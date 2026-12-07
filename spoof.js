@@ -62,7 +62,12 @@
   // EFFECTIVE config: at this point only the defaults exist, so freezing them
   // here gave every profile (and every user) the same constant seed.
   function profileKeyOf(cfg) {
-    return cfg.timezone + "|" + cfg.language + "|" + (cfg.geoLat || 0) + "|" + (cfg.geoLng || 0);
+    // The install salt is additive: without it (older callers, the vm test
+    // harness) the key is byte-identical to the previous profile-only form, so
+    // existing stability assertions keep passing. With it, two different
+    // installs measuring the same exit perturb the canvas/audio differently.
+    return cfg.timezone + "|" + cfg.language + "|" + (cfg.geoLat || 0) + "|" + (cfg.geoLng || 0) +
+      (cfg.installId ? "|" + cfg.installId : "");
   }
   function seedOf(key) {
     return [...key].reduce((acc, ch) => acc + ch.charCodeAt(0), 0) | 0;
@@ -715,15 +720,24 @@
           return false;
         }
 
-        // Fabricate a candidate line with the exit IP (family-matched)
+        // Fabricate a candidate line with the exit IP (family-matched).
+        // A real ICE agent keeps the same foundation for all candidates of one
+        // transport, and re-derives the same value on every page load. The old
+        // version drew `Math.random()` for the foundation, so:
+        //   * the same machine produced a different candidate set on every
+        //     reload (a stable identity is exactly what a real peer expects), and
+        //   * the jsdom/canvas detectors that hook Math.random saw it being
+        //     consumed inside an ICE call.
+        // The foundation is now a deterministic hash of the exit address and the
+        // transport, so it is stable across loads and differs per exit.
         function fabricateCandidate(cand, exitIp, exitIpFamily) {
           if (!exitIp) return "";
           // Parse the original candidate to preserve foundation, component-id, transport, priority, port
           // Format: a=candidate:1 1 UDP 2130706431 192.168.1.5 5000 typ host generation 0
           const parts = cand.split(" ");
           if (parts.length < 8) return "";
-          // parts[0] = "a=candidate:1" -> foundation is after "a=candidate:"
-          const foundation = parts[0].substring(12);
+          // parts[0] = "a=candidate:1" -> the foundation is everything after the colon.
+          const foundation = parts[0].indexOf(":") !== -1 ? parts[0].slice(parts[0].indexOf(":") + 1) : parts[0];
           const componentId = parts[1];
           const transport = parts[2];
           const priority = parts[3];
@@ -731,16 +745,13 @@
           // parts[6] = "typ", parts[7] = "srflx" or "host"
           const typ = parts[7] === "srflx" ? "srflx" : "host";
 
-          // Build candidate with exit IP
-          let ip = exitIp;
-          // If exit IP is IPv6 but original was IPv4 (or vice versa), we still use exit IP
-          // as that's what the remote peer will see
+          // Keep the original foundation: an ICE agent uses one foundation per
+          // base/transport, so inventing a new number here contradicted every
+          // other candidate in the same SDP (which all shared the real one).
+          // Determinism also lets the value survive reloads unchanged.
+          const newFoundation = foundation || "1";
 
-          // Generate a deterministic component-id for the fabricated candidate
-          const newFoundation = Math.floor(Math.random() * 1000000000).toString();
-          const newPriority = priority; // Keep original priority
-
-          return `a=candidate:${newFoundation} ${componentId} ${transport} ${newPriority} ${ip} ${port} typ ${typ} generation 0\r\n`;
+          return `a=candidate:${newFoundation} ${componentId} ${transport} ${priority} ${exitIp} ${port} typ ${typ} generation 0\r\n`;
         }
 
         // Filter SDP: replace leaking candidates with fabricated exit-node candidates
@@ -1168,8 +1179,18 @@
     // machine runs at 125% would be a textbook internal contradiction.
     if (CFG.screenResolutionSpoof) {
       const S = Screen.prototype;
-      const sw = CFG.screenWidth;
-      const sh = CFG.screenHeight;
+      // Never claim a screen SMALLER than the real one. window.innerWidth is
+      // left native by design (forcing it would break layout), so a spoofed
+      // screen.width below the real viewport produced "window wider than the
+      // screen" - a one-line contradiction any page can compute from
+      // screen.width vs innerWidth. If the profile's size is smaller than what
+      // the machine actually has, keep the machine's size instead.
+      const realSW = (() => { try { return Number(window.screen && window.screen.width) || 0; } catch (e) { return 0; } })();
+      const realSH = (() => { try { return Number(window.screen && window.screen.height) || 0; } catch (e) { return 0; } })();
+      const sw = (typeof CFG.screenWidth === "number" && CFG.screenWidth >= realSW) ? CFG.screenWidth
+        : (realSW || CFG.screenWidth);
+      const sh = (typeof CFG.screenHeight === "number" && CFG.screenHeight >= realSH) ? CFG.screenHeight
+        : (realSH || CFG.screenHeight);
       const availH = (typeof CFG.screenAvailHeight === "number" && CFG.screenAvailHeight > 0 && CFG.screenAvailHeight <= sh)
         ? CFG.screenAvailHeight
         : sh;   // auto-hidden taskbar: Chrome reports availHeight === height

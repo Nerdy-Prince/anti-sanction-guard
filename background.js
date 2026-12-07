@@ -32,7 +32,13 @@
 
 const SETTINGS_KEY = "settings";
 const RUNTIME_KEY = "runtime";
-const SETTINGS_VERSION = 2;
+const SETTINGS_VERSION = 3;
+// One random string, minted once per installation and never sent anywhere.
+// It is mixed into the page-side noise seed so two machines that happen to
+// share the same exit country do not share the exact same canvas/audio
+// perturbation (a stable value derived from the exit alone would be a
+// cross-user identifier, not just a cross-profile one).
+const INSTALL_ID_KEY = "asg-install-id";
 
 const DNR_BLOCK_ID = 100;
 const DNR_AL_ID = 101;
@@ -102,7 +108,7 @@ const GEO_PROFILES = {
     devicePixelRatio: 1,
     colorDepth: 24,
     hardwareConcurrency: 12,
-    deviceMemory: 16,
+    deviceMemory: 8,
     platform: "Win32",
     cpuClass: "x64"
   },
@@ -124,7 +130,7 @@ const GEO_PROFILES = {
     devicePixelRatio: 1,
     colorDepth: 24,
     hardwareConcurrency: 8,
-    deviceMemory: 16,
+    deviceMemory: 8,
     platform: "Win32",
     cpuClass: "x64"
   },
@@ -146,7 +152,7 @@ const GEO_PROFILES = {
     devicePixelRatio: 1,
     colorDepth: 24,
     hardwareConcurrency: 8,
-    deviceMemory: 16,
+    deviceMemory: 8,
     platform: "Win32",
     cpuClass: "x64"
   },
@@ -168,7 +174,7 @@ const GEO_PROFILES = {
     devicePixelRatio: 1,
     colorDepth: 24,
     hardwareConcurrency: 8,
-    deviceMemory: 16,
+    deviceMemory: 8,
     platform: "Win32",
     cpuClass: "x64"
   },
@@ -190,7 +196,7 @@ const GEO_PROFILES = {
     devicePixelRatio: 1,
     colorDepth: 24,
     hardwareConcurrency: 12,
-    deviceMemory: 32,
+    deviceMemory: 8,
     platform: "Win32",
     cpuClass: "x64"
   },
@@ -212,7 +218,7 @@ const GEO_PROFILES = {
     devicePixelRatio: 1,
     colorDepth: 24,
     hardwareConcurrency: 8,
-    deviceMemory: 16,
+    deviceMemory: 8,
     platform: "Win32",
     cpuClass: "x64"
   },
@@ -234,7 +240,7 @@ const GEO_PROFILES = {
     devicePixelRatio: 1,
     colorDepth: 24,
     hardwareConcurrency: 12,
-    deviceMemory: 32,
+    deviceMemory: 8,
     platform: "Win32",
     cpuClass: "x64"
   },
@@ -256,7 +262,7 @@ const GEO_PROFILES = {
     devicePixelRatio: 1,
     colorDepth: 24,
     hardwareConcurrency: 8,
-    deviceMemory: 16,
+    deviceMemory: 8,
     platform: "Win32",
     cpuClass: "x64"
   },
@@ -278,7 +284,7 @@ const GEO_PROFILES = {
     devicePixelRatio: 1,
     colorDepth: 24,
     hardwareConcurrency: 8,
-    deviceMemory: 16,
+    deviceMemory: 8,
     platform: "Win32",
     cpuClass: "x64"
   },
@@ -300,7 +306,7 @@ const GEO_PROFILES = {
     devicePixelRatio: 1,
     colorDepth: 24,
     hardwareConcurrency: 8,
-    deviceMemory: 16,
+    deviceMemory: 8,
     platform: "Win32",
     cpuClass: "x64"
   },
@@ -322,7 +328,7 @@ const GEO_PROFILES = {
     devicePixelRatio: 1,
     colorDepth: 24,
     hardwareConcurrency: 8,
-    deviceMemory: 16,
+    deviceMemory: 8,
     platform: "Win32",
     cpuClass: "x64"
   }
@@ -1376,6 +1382,35 @@ async function getSettings() {
   return validateAndSanitizeSettings(merged);
 }
 
+// A stable, per-installation random string. Created once and reused; it never
+// leaves the machine (it is only folded into the page-side noise seed). Two
+// installs that measure the same exit therefore perturb canvas/audio
+// differently, while a single install stays byte-identical across reloads -
+// the two properties the noise layer needs to be both non-identifying and
+// non-suspicious.
+let installIdCache = null;
+async function getInstallId() {
+  if (installIdCache) return installIdCache;
+  try {
+    const data = await chrome.storage.local.get(INSTALL_ID_KEY);
+    let id = data[INSTALL_ID_KEY];
+    if (typeof id !== "string" || id.length < 16) {
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      id = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+      await chrome.storage.local.set({ [INSTALL_ID_KEY]: id });
+    }
+    installIdCache = id;
+    return id;
+  } catch (e) {
+    // If storage is unavailable, fall back to an ephemeral value: the noise is
+    // still stable within this worker's lifetime, which is better than nothing
+    // and never crashes the injection path.
+    installIdCache = installIdCache || String(Date.now()) + "-" + Math.random().toString(36).slice(2);
+    return installIdCache;
+  }
+}
+
 // Does the concrete configuration still equal what this level promises? The
 // dial is a preset, so a user who unticks a layer by hand has left the preset
 // behind; the UI must be able to say "custom" instead of naming a level whose
@@ -2250,6 +2285,10 @@ async function broadcastSpoofConfig(profile, settings, measuredExit) {
           exitIp: measuredExit?.ip || profile.exitIp,
           exitCountry: measuredExit?.countryCode || profile.exitCountry,
           exitIpFamily: measuredExit?.ipFamily || "IPv4",
+          // Per-install salt for the page-side noise seed. Additive: a config
+          // without it keeps the old (profile-only) seed, so older callers and
+          // the test harness are unaffected.
+          installId: await getInstallId(),
           disabled: siteCfg.disabled
         };
 
@@ -2802,6 +2841,13 @@ function computeSiteCfg(host, settings, runtime) {
     language: profile.language,
     languages: profile.languages,
     acceptLanguage: profile.acceptLanguage,
+    // A page-side consumer reads BOTH names. computeSiteCfg used to publish
+    // only `geoMode`, so every `siteCfg.geolocation` lookup (the two config
+    // broadcasters) came back undefined and the injected spoof.js never saw
+    // "block"/"allow" - it silently kept the "proxy" default and handed a
+    // real-looking position to a page the user had asked to block geolocation
+    // for. Publish the canonical name too so the two views cannot diverge.
+    geolocation: profile.geolocation,
     geoMode: profile.geolocation,
     geoLat: profile.geoLat,
     geoLng: profile.geoLng,
@@ -3297,6 +3343,10 @@ async function injectContentScript(tabId, frameId = 0, frameUrl = null) {
       platform: siteCfg.platform,
       hardwareConcurrency: siteCfg.hardwareConcurrency,
       deviceMemory: siteCfg.deviceMemory,
+      // Per-install salt: the document-start config must carry the same noise
+      // salt as the later broadcast, or the first load and every reload would
+      // perturb the canvas/audio differently on the same site.
+      installId: await getInstallId(),
       disabled: siteCfg.disabled
     };
 
