@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Private key material — NEVER publish
+test/certs/*.key
+tmp-spki.der
+*.pem
+*.p12
+*.pfx
+.env
+.env.*
+
+# Generated logs / scratch output
+*.log
+test/out.txt
+test/err.txt
+test/output.txt
+test-background.out
+test-output.txt
+
+# OS files
+.DS_Store
+Thumbs.db

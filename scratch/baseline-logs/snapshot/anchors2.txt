@@ -1,0 +1,34 @@
+421: geolocation: "proxy", failTolerance: 4, probeIntervalSec: 30,
+426: geolocation: "proxy", failTolerance: 4, probeIntervalSec: 30,
+431: geolocation: "proxy", failTolerance: 3, probeIntervalSec: 25,
+436: geolocation: "proxy", failTolerance: 3, probeIntervalSec: 20,
+441: geolocation: "proxy", failTolerance: 2, probeIntervalSec: 15,
+446: geolocation: "proxy", failTolerance: 2, probeIntervalSec: 15,
+451: geolocation: "proxy", failTolerance: 2, probeIntervalSec: 12,
+456: geolocation: "proxy", failTolerance: 2, probeIntervalSec: 10,
+461: geolocation: "block", failTolerance: 1, probeIntervalSec: 6,
+466: geolocation: "block", failTolerance: 1, probeIntervalSec: 4,
+499: s.tunnel = { ...(s.tunnel || {}), probeIntervalSec: p.probeIntervalSec, failTolerance: p.failTolerance };
+520: mode: "system",
+523: probeIntervalSec: 15,
+524: failTolerance: 2
+562: compatMode: false
+1125: if (typeof out.tunnel.probeIntervalSec !== "number" || out.tunnel.probeIntervalSec < 5) {
+1126: out.tunnel = { ...out.tunnel, probeIntervalSec: DEFAULT_SETTINGS.tunnel.probeIntervalSec };
+1128: if (typeof out.tunnel.failTolerance !== "number" || out.tunnel.failTolerance < 1) {
+1129: out.tunnel = { ...out.tunnel, failTolerance: DEFAULT_SETTINGS.tunnel.failTolerance };
+1152: out.spoof = { ...out.spoof, compatMode: false };
+1740: const d = Object.getOwnPropertyDescriptor(window, "__asgBootstrap");
+1741: if (d && typeof d.set === "function") window.__asgBootstrap = cfg;
+1744: world: "MAIN"
+1778: const failTolerance = adv.strictMode === true ? 1 : (tunnel.failTolerance || 2);
+1806: if (rt.failCount >= failTolerance && killSwitch) {
+1820: if (rt.failCount >= failTolerance && killSwitch) {
+1866: if (rt.failCount >= failTolerance && killSwitch) {
+1881: if (rt.failCount >= failTolerance && killSwitch) {
+1917: const interval = (settings.tunnel?.probeIntervalSec || 15) * 1000;
+2428: async function injectContentScript(tabId, frameId = 0, frameUrl = null) {
+2482: const d = Object.getOwnPropertyDescriptor(window, "__asgBootstrap");
+2483: if (d && typeof d.set === "function") window.__asgBootstrap = cfg;
+2486: world: "MAIN"
+2498: chrome.webNavigation.onCommitted.addListener(async (details) => {

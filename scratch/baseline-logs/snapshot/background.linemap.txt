@@ -1,0 +1,25 @@
+TOTAL 2622
+19: //  - FAIL-CLOSED: proxy configured + tunnel down => block ALL browser
+667: function buildPacScript(proxyCfg, bypassList, compatSites) {
+679: const proxyDirective = `${keyword} ${pacHost}:${port}`;
+723: if (isPlainHostName(host)) return "DIRECT";
+739: return "${proxyDirective}";
+1263: async function setBlock(block, bypass, compatList) {
+1279: excludedInitiatorDomains: [chrome.runtime.id]
+1359: async function applyAll(settings, trigger = "init", probeMeasuredExit = null) {
+1473: // FAIL-CLOSED: Install kill-switch block BEFORE proxy/probes when proxy is configured
+1477: await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+1500: await chrome.proxy.settings.set({ value: { mode: "pac_script", pacScript: { data: pac } }, scope: "regular" });
+1510: await chrome.proxy.settings.set({ value: { mode: "direct" }, scope: "regular" });
+1519: await chrome.proxy.settings.set({ value: { mode: "direct" }, scope: "regular" });
+1529: await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+1559: await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+1767: async function probeCycle() {
+1807: rt.tunnelState = "down";
+1808: await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+1821: rt.tunnelState = "down";
+1822: await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+1867: rt.tunnelState = "down";
+1868: await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+1882: rt.tunnelState = "down";
+1884: await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));

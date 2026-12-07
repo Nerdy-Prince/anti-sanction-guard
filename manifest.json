@@ -1,0 +1,59 @@
+{
+  "manifest_version": 3,
+  "name": "AntiSanction Guard - Advanced Anti-Sanction Tunnel",
+  "version": "2.1.0",
+  "description": "Anti-sanction tunnel with graded protection levels (1-10), full VPN detection, automatic geo-profile adaptation, zero-leak fingerprint spoofing, and a fail-closed kill-switch. Detects system-wide VPN tunnels, aligns every browser fingerprint with the exit country, prevents WebRTC/DNS/Canvas/WebGL/AudioContext leaks, and routes Iranian sites DIRECT. Nerdy Prince security architecture.",
+  "author": "Nerdy Prince",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAx6pk1+UfRdCdygA9j5CWjp2MerZVbbIlDCjkqR78g935Eiod/eoW/QnJfLK6oiv9SRXohQEL5HSIzm530trwmcAav8dFtvv+ynNhpLAxF0iCQAhFN+/Rvs2kWLEcP5SgU1yy8uzr8zfC+WkvWeGpyXVwlewvhPdfwIdj8YUOpjfcgA4c5S68DxXCsbW+x8+4Bgdd6kXQqu/c6IX04ftVcxkJ83PfaZFjP+tqnTrL+DEtKZ1DOEm/jhhzwjKHe6WulFl63e186gca0ZgsQmgfwIUZeDd3qwpYkmSDHtyl5uNtShXrR1wAjvYHca4itC3IgRfStlLB82bai7P5HeIO6wIDAQAB",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "proxy",
+    "storage",
+    "alarms",
+    "privacy",
+    "webRequest",
+    "webRequestAuthProvider",
+    "declarativeNetRequest",
+    "notifications",
+    "scripting",
+    "webNavigation",
+    "system.network",
+    "tabs"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["inject-loader.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "ISOLATED"
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["spoof.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "options_page": "options.html",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
