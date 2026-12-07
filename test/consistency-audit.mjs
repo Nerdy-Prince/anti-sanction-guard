@@ -58,6 +58,11 @@ const TLS_PORT = parseInt(arg("tls-port", "14443"), 10);
 const CDP_PORT = parseInt(arg("cdp-port", "9224"), 10);
 const RUN_TAG = arg("tag", "run1");
 const KEEP = argv.includes("--keep");
+// Headless is the safe default, but on a host with a real display the headless
+// extension popup target can be unreachable over CDP (observed on Chrome 158:
+// the control channel never opens). ASG_HEADLESS=0 forces a windowed run so the
+// audit can reach the popup; ASG_HEADLESS=1 forces headless back on.
+const HEADLESS = process.env.ASG_HEADLESS !== "0";
 const STAGE = path.join(TMP, "asg-audit-ext-" + RUN_TAG);
 const PROFILE = path.join(TMP, "asg-audit-profile-" + RUN_TAG);
 const JA3_FILE = path.join(OUT_DIR, "ja3-" + RUN_TAG + ".jsonl");
@@ -699,10 +704,11 @@ async function main() {
     "--disable-features=DialMediaRouteProvider,Translate",
     "--enable-features=NetworkService",
     "--ignore-certificate-errors-spki-list=" + spki.b64,
-    // Headless + no-sandbox: the live audits run on a Linux host without a
-    // usable display/sandbox; Chrome 158's new headless loads unpacked
-    // extensions, so the battery is unchanged.
-    "--headless=new",
+    // Headless is the default (Linux host without a usable display). When a
+    // display is available, ASG_HEADLESS=0 runs windowed because Chrome 158's
+    // new headless does not always expose the extension popup target over CDP,
+    // which the control channel needs.
+    ...(HEADLESS ? ["--headless=new"] : []),
     "--no-sandbox", "--disable-setuid-sandbox",
     "--window-size=1280,900",
     "about:blank"

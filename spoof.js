@@ -1189,10 +1189,18 @@
       // intentional anti-fingerprinting move and is not itself impossible.)
       const innerW = (() => { try { return Number(window.innerWidth) || 0; } catch (e) { return 0; } })();
       const innerH = (() => { try { return Number(window.innerHeight) || 0; } catch (e) { return 0; } })();
-      const sw = (typeof CFG.screenWidth === "number" && CFG.screenWidth >= innerW) ? CFG.screenWidth
-        : (innerW || CFG.screenWidth);
-      const sh = (typeof CFG.screenHeight === "number" && CFG.screenHeight >= innerH) ? CFG.screenHeight
-        : (innerH || CFG.screenHeight);
+      // outerWidth/Height can exceed the inner viewport (browser chrome), and a
+      // reported screen smaller than the window's outer box is the exact
+      // "impossible geometry" a checker computes from outerHeight vs screen.height.
+      // Floor on the larger of the two when the value is available.
+      const outerW = (() => { try { return Number(window.outerWidth) || 0; } catch (e) { return 0; } })();
+      const outerH = (() => { try { return Number(window.outerHeight) || 0; } catch (e) { return 0; } })();
+      const floorW = Math.max(innerW, outerW);
+      const floorH = Math.max(innerH, outerH);
+      const sw = (typeof CFG.screenWidth === "number" && CFG.screenWidth >= floorW) ? CFG.screenWidth
+        : (floorW || CFG.screenWidth);
+      const sh = (typeof CFG.screenHeight === "number" && CFG.screenHeight >= floorH) ? CFG.screenHeight
+        : (floorH || CFG.screenHeight);
       const availH = (typeof CFG.screenAvailHeight === "number" && CFG.screenAvailHeight > 0 && CFG.screenAvailHeight <= sh)
         ? CFG.screenAvailHeight
         : sh;   // auto-hidden taskbar: Chrome reports availHeight === height
