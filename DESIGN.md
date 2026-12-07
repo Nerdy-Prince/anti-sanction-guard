@@ -40,7 +40,7 @@ IDs read: `asgField protectRing statusPill statusText toggleLabel masterToggle
 geoCountry geoCity exitClock profileMatch exitIp latency tz lang coords isp
 realIpLine realIpVal scanCount scanFill checkList webrtcResult vpnBanner
 vpnDetail vpnChip vpnAutoAdapt tunnelEnabled tunnelModeState tunnelModeSelector
-btnModeSystem btnModeProxy btnProbe btnGeo btnOptions`.
+btnModeSystem btnModeProxy btnProbe btnGeo btnOptions killSwitchTag`.
 Selector read: `.tunnel-mode-btn[data-mode]`, `vpnChip .dot`,
 `vpnChip span:last-child`, `scanFill.parentElement` (`.scan-bar`).
 Classes written: `chip up|warmup|down|cfg|off|unknown`, `check-item
