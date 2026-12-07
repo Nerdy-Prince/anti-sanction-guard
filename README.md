@@ -1,11 +1,54 @@
-# AntiSanction Guard v3 — تونل جامع ضد تحریم برای کروم
+# AntiSanction Guard v3
+
+A **Manifest V3 Chrome extension** that runs a **SOCKS5 / SOCKS4 / HTTP / HTTPS** proxy across the whole browser with a **fail-closed kill-switch**, auto-detects the **exit country / city / coordinates**, aligns **timezone, language and geolocation** with the exit node, blocks WebRTC/DNS/Canvas/WebGL/AudioContext leaks, adds **per-install fingerprint noise**, reports an **exit-node quality check** (registered country, registry name, owner), and keeps **Iranian domains always DIRECT**.
+
+> Built by **[@Nerdy-Prince](https://github.com/Nerdy-Prince)** — Nerdy Prince security architecture and visual identity.
+> **Version 3.0.0** · MIT licensed · no telemetry, no remote calls beyond the public probe/geo endpoints listed below.
+
+### Highlights of v3
+
+- **Correct geolocation propagation** — the `block`/`allow` geolocation mode now actually reaches the page (it was silently dropped before).
+- **`deviceMemory` capped at 8** — matching what Chrome can emit; 16/32 was an impossible value.
+- **Realistic WebRTC candidates** — deterministic, self-consistent foundation/priority instead of `Math.random`.
+- **Per-install noise salt** — canvas/audio noise is unique per installation yet stable within one (no shared cross-user canvas hash).
+- **Screen geometry floor** — the reported screen is never smaller than the live viewport.
+- **Probe-allow kill-switch rule** — the fail-closed block can never lock out its own recovery probes.
+- **Exit-node quality panel** — reads the public RDAP registry record (registered country vs geo, block name, owner) so you can see how "clean" your exit IP looks.
+- **No duplicate `navigator.languages`** — removed a `[en-US,en-US]` tell that no stock Chrome emits.
+
+### Install (unpacked)
+
+1. Open `chrome://extensions`.
+2. Turn on **Developer mode**.
+3. **Load unpacked** and select this folder.
+4. Pin the extension to the toolbar.
+
+> Requires **Chrome 116+**. To run the live test suites you need `Chrome for Testing` (regular Chrome ignores `--load-extension`). On this machine the Playwright Chromium build works.
+
+### Tests
+
+```
+npm test          # background logic, privacy scan, spoof harness, PAC routing
+npm run test:live # live consistency audit + UI screenshots (needs Chrome for Testing)
+```
+
+### Privacy
+
+No telemetry and no analytics. The only network calls are the public IP/geo endpoints
+(`ipapi.co`, `ipwho.is`, `ipinfo.io`, `ifconfig.me`, `api.ipify.org`), the public RDAP
+registries (for the exit-quality check), and loopback probes for local proxy auto-detect.
+
+---
+
+<div dir="rtl">
+
+# نگهبان ضد تحریم نسخهٔ ۳ — تونل جامع ضد تحریم برای کروم
 
 افزونهٔ Manifest V3 برای کروم که یک پروکسی **SOCKS5/SOCKS4/HTTP/HTTPS** را روی کل مرورگر فعال می‌کند،
 با **کیل‌سوییچ fail-closed**، **تشخیص خودکار کشور/شهر/مختصات سرور خروجی**، هم‌ترازی زبان و تایم‌زون و
 موقعیت جغرافیایی با سرور خروجی، جلوگیری از نشت WebRTC، پوشش فینگرپرینت، و **DIRECT همیشگی سایت‌های ایرانی**.
 
 > **ساخته شده توسط [@Nerdy-Prince](https://github.com/Nerdy-Prince)** — معماری امنیتی و هویت بصری Nerdy Prince.
-> آیدی اکانت گیتهاب: `@Nerdy-Prince`.
 
 ---
 
@@ -21,9 +64,11 @@
 | ۳ | **واقعی‌سازی کاندیدای WebRTC** — foundation قطعی (نه `Math.random`) و هم‌خوان با بقیهٔ کاندیداها | کاندیدای ساختگی پیش از این در هر بارگذاری عوض می‌شد و با SDP واقعی نمی‌خواند. |
 | ۴ | **نمکِ نصب (install salt)** روی بذر نویز کانواس/صدا | دو کاربر با کشور خروج یکسان، دیگر دقیقاً یک اثر انگشت کانواس ندارند؛ در همان نصب پایدار می‌ماند. |
 | ۵ | **هم‌خوانی رزولوشن صفحه** — هیچ‌وقت کوچک‌تر از viewport گزارش نمی‌شود | «پنجره پهن‌تر از صفحه» یک تناقض یک‌خطی بود. |
-| ۶ | **قاعدهٔ allow برای endpointهای پروب** | تضمین می‌کند بلاکِ fail-closed هرگز مسیر بازیابی خودش را نبندد (بدون این، یک بلاک می‌توانست دائمی شود). |
+| ۶ | **قاعدهٔ allow برای endpointهای پروب** | تضمین می‌کند بلاکِ fail-closed هرگز مسیر بازیابی خودش را نبنند (بدون این، یک بلاک می‌توانست دائمی شود). |
 | ۷ | **کوتاه‌شدن کش خروج به ۲ دقیقه** | بعد از تعویض سرور، زبان/تایم‌زون قدیمی تا ۱۰ دقیقه روی صفحه می‌ماند. |
 | ۸ | **نمایش روش تشخیص و نشانگر KILL-SWITCH** در پاپاپ | کاربر می‌فهمد چرا سایت‌ها خطا می‌دهند و تونل چگونه شناسایی شده. |
+| ۹ | **پنل کیفیت گرهٔ خروج** — خواندن ثبت عمومی (RDAP) | `registered country` و اسم بلاک (مثل `MOZILLA-FIREFOX-VPN`) را نشان می‌دهد. |
+| ۱۰ | **حذف `navigator.languages` تکراری** (`[en-US,en-US]`) | زبان تکراری یک tell است که کروم واقعی هرگز نمی‌دهد. |
 
 ---
 
@@ -31,7 +76,7 @@
 
 ۱. کروم را باز کنید و به `chrome://extensions` بروید.
 ۲. بالای صفحه **Developer mode** را روشن کنید.
-۳. **Load unpacked** را بزنید و پوشهٔ همین پروژه (`anti-sanction-guard`) را انتخاب کنید.
+۳. **Load unpacked** را بزنید و پوشهٔ همین پروژه را انتخاب کنید.
 ۴. آیکون افزونه را در نوار ابزار پین کنید.
 
 > نیاز به **کروم ۱۱۶ یا بالاتر**. برای اجرای خودکار تست‌های زنده به `Chrome for Testing` نیاز دارید
@@ -271,3 +316,5 @@ SOCKS5 محلی (`test/geo-stub.js`) بالا می‌آورد که خودش TLS 
   منطقهٔ واقعی** ندارند — این با `privacy-audit.js` به‌صورت خودکار بررسی می‌شود.
 - هیچ `web_accessible_resources` وجود ندارد، پس صفحه نمی‌تواند فایل‌های افزونه را بخواند.
 - رشته‌های فارسی فقط در پاپاپ/تنظیمات و اعلان‌های داخلی هستند، هیچ‌کدام به صفحه تزریق نمی‌شوند.
+
+</div>

@@ -1,5 +1,14 @@
 {
-  "dependencies": {
+  "name": "anti-sanction-guard",
+  "version": "3.0.0",
+  "description": "AntiSanction Guard — a Manifest V3 Chrome extension: fail-closed anti-sanction tunnel with graded protection levels, VPN detection, geo-aligned fingerprint spoofing, per-install noise, an exit-node quality check, and always-DIRECT Iranian domains. By Nerdy Prince.",
+  "private": true,
+  "author": "Nerdy Prince",
+  "scripts": {
+    "test": "node test/background-test.js && node test/privacy-audit.js && node test/spoof-harness-test.js && node test/spoof-load-test.js && node test/pac-test.mjs",
+    "test:live": "node test/consistency-audit.mjs && node test/ui-shots.mjs"
+  },
+  "devDependencies": {
     "sharp": "^0.35.5"
   }
 }
