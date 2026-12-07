@@ -13,7 +13,7 @@ A **Manifest V3 Chrome extension** that runs a **SOCKS5 / SOCKS4 / HTTP / HTTPS*
 - **Per-install noise salt** — canvas/audio noise is unique per installation yet stable within one (no shared cross-user canvas hash).
 - **Screen geometry floor** — the reported screen is never smaller than the live viewport.
 - **Probe-allow kill-switch rule** — the fail-closed block can never lock out its own recovery probes.
-- **Exit-node quality panel** — reads the public RDAP registry record (registered country vs geo, block name, owner) so you can see how "clean" your exit IP looks.
+- **Exit-node quality panel** — reads the public RDAP registry record (registered country vs geo, block name, owner) and **predicts which strict sites may ask for a bot check**, so you can see how "clean" your exit IP looks before you browse.
 - **No duplicate `navigator.languages`** — removed a `[en-US,en-US]` tell that no stock Chrome emits.
 
 ### Install (unpacked)
@@ -67,7 +67,7 @@ registries (for the exit-quality check), and loopback probes for local proxy aut
 | ۶ | **قاعدهٔ allow برای endpointهای پروب** | تضمین می‌کند بلاکِ fail-closed هرگز مسیر بازیابی خودش را نبنند (بدون این، یک بلاک می‌توانست دائمی شود). |
 | ۷ | **کوتاه‌شدن کش خروج به ۲ دقیقه** | بعد از تعویض سرور، زبان/تایم‌زون قدیمی تا ۱۰ دقیقه روی صفحه می‌ماند. |
 | ۸ | **نمایش روش تشخیص و نشانگر KILL-SWITCH** در پاپاپ | کاربر می‌فهمد چرا سایت‌ها خطا می‌دهند و تونل چگونه شناسایی شده. |
-| ۹ | **پنل کیفیت گرهٔ خروج** — خواندن ثبت عمومی (RDAP) | `registered country` و اسم بلاک (مثل `MOZILLA-FIREFOX-VPN`) را نشان می‌دهد. |
+| ۹ | **پنل کیفیت گرهٔ خروج** — خواندن ثبت عمومی (RDAP) | `registered country` و اسم بلاک (مثل `MOZILLA-FIREFOX-VPN`) را نشان می‌دهد و پیش‌بینی می‌کند کدام سایت سخت‌گیر ممکن است چالش ربات بدهد. |
 | ۱۰ | **حذف `navigator.languages` تکراری** (`[en-US,en-US]`) | زبان تکراری یک tell است که کروم واقعی هرگز نمی‌دهد. |
 
 ---

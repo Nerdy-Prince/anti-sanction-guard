@@ -1310,12 +1310,41 @@ function classifyExitQuality(reg, company, host) {
   return flags;
 }
 
+// Which known-strict sites are likely to challenge this exit? This is the
+// practical read of the flags: an IP whose registry/hostname/owner names a VPN,
+// or a plain datacenter range, is what Cloudflare Turnstile and Reddit's own
+// bot check act on - independent of the browser fingerprint. The mapping is
+// based on the live 25-site reaction test (Google/Amazon/... did NOT challenge
+// a commercial exit; Cloudflare-fronted sites and Reddit did).
+const CHALLENGE_PRONE_ID = ["cloudflare", "cloudflare-turnstile", "reddit", "stackoverflow", "indeed"];
+function challengeRisk(flags, reg, exitCountry) {
+  const commercial = !!(flags && (flags.registryNamesVpn || flags.hostnameNamesVpn)) ||
+    !!(flags && flags.datacenterOrg);
+  const regMismatch = !!(reg && reg.country && exitCountry && reg.country !== exitCountry);
+  // The two facts that predicted a challenge in the live run were: (a) the exit
+  // is a known commercial VPN/datacenter, and (b) the registry country does not
+  // match where it geolocates. Either raises the odds on Cloudflare/Reddit.
+  const level = commercial && regMismatch ? "high" : commercial ? "medium" : regMismatch ? "medium" : "low";
+  return {
+    level,
+    // Only name the sites when the odds are actually raised; otherwise the panel
+    // stays quiet about sites that never challenged in the test.
+    watch: level === "low" ? [] : CHALLENGE_PRONE_ID,
+    reason: commercial
+      ? "the exit is a commercial VPN / datacenter address"
+      : regMismatch
+        ? "the registered country differs from the geolocated country"
+        : "no commercial signal found on the exit"
+  };
+}
+
 // Full exit-node quality snapshot for an IP, used by the popup button. Built to
 // never throw: a failed sub-check returns null and the popup shows "unknown".
-async function exitNodeQuality(ip) {
+async function exitNodeQuality(ip, exitCountry = null) {
   if (!ip) return { ok: false, error: "no exit ip" };
   const [reg, company] = await Promise.all([probeRegistry(ip), probeCompany(ip)]);
   const flags = classifyExitQuality(reg, company, ip);
+  const risk = challengeRisk(flags, reg, exitCountry);
   return {
     ok: true,
     ip,
@@ -1324,6 +1353,7 @@ async function exitNodeQuality(ip) {
     registryHandle: reg ? reg.handle : null,
     company: company || null,
     flags,
+    risk,
     checkedAt: Date.now()
   };
 }
@@ -3245,7 +3275,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // records alone. Never cached in runtime - it is an explicit check.
           const rtNow = await getRuntime();
           const ip = msg.ip || rtNow.exitIp || null;
-          const quality = await exitNodeQuality(ip);
+          const quality = await exitNodeQuality(ip, rtNow.exitCountry || null);
           sendResponse({ ok: true, quality });
           break;
         }
@@ -3686,6 +3716,7 @@ function __hooks() {
     getInstallId,
     registeredCountryFromRdap,
     classifyExitQuality,
+    challengeRisk,
     exitNodeQuality,
     probeRegistry,
     PROBE_ALARM,

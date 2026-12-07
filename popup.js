@@ -478,6 +478,17 @@ function renderQuality(q) {
     (q.registeredCountry && exitCountry && q.registeredCountry !== exitCountry);
   row(susp ? "This exit looks like a commercial VPN to a site" : "This exit looks clean on public records",
     susp ? "SUSPICIOUS" : "CLEAN", susp ? "warn" : "pass");
+
+  // 5. bot-challenge prediction: which known-strict sites are likely to ask for
+  // a CAPTCHA / "just a moment", and why. Only shown when the odds are raised.
+  const risk = q.risk;
+  if (risk && risk.level && risk.level !== "low") {
+    const watchers = (risk.watch || []).join(", ");
+    row(`May trigger a bot check on: ${watchers}`,
+      risk.level.toUpperCase(), "warn");
+  } else if (risk) {
+    row("No known-strict site is expected to challenge this exit", "OK", "pass");
+  }
 }
 
 function runQualityCheck() {

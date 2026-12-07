@@ -872,6 +872,17 @@ async function main() {
 
     const dc = hooks.classifyExitQuality({ name: "DIGITALOCEAN-14" }, "DigitalOcean, LLC", "1.2.3.4");
     ok(dc.datacenterOrg === true, "classifier flags a datacenter owner");
+
+    // challenge-risk prediction (from the live 25-site test)
+    const rHigh = hooks.challengeRisk({ registryNamesVpn: true }, { country: "US" }, "DE");
+    ok(rHigh.level === "high" && rHigh.watch.length > 0 && rHigh.watch.includes("cloudflare"),
+      "a commercial exit whose registry country mismatches geo is a high challenge risk naming Cloudflare");
+    const rMed = hooks.challengeRisk({ datacenterOrg: true }, { country: "US" }, "US");
+    ok(rMed.level === "medium" && rMed.watch.includes("reddit"),
+      "a commercial exit in the same country is medium risk and still names the strict sites");
+    const rLow = hooks.challengeRisk({ registryNamesVpn: false, datacenterOrg: false, hostnameNamesVpn: false }, { country: "DE" }, "DE");
+    ok(rLow.level === "low" && rLow.watch.length === 0,
+      "a clean residential-looking exit predicts no challenge and names no sites");
   }
 
   // ---- navigator.languages must never repeat an entry ----
