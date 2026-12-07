@@ -585,7 +585,16 @@
     // --- 2. LANGUAGE / LOCALE SPOOFING ---
     if (CFG.languageSpoof) {
       const getLang = () => CFG.language;
-      const getLangs = () => CFG.languages;
+      // navigator.languages must never contain a duplicate. A config that
+      // arrived as ["en-US","en-US"] (the old [locale,"en-US"] build) is caught
+      // here too, so no path can install the one tell no stock Chrome emits.
+      const getLangs = () => {
+        const raw = Array.isArray(CFG.languages) && CFG.languages.length ? CFG.languages : [CFG.language];
+        const out = [];
+        for (const l of raw) if (l && !out.includes(l)) out.push(l);
+        if (!out.length) out.push("en-US");
+        return out;
+      };
       const getAcceptLang = () => CFG.acceptLanguage;
 
       // Navigator.prototype, not the navigator instance: `navigator` starts life
@@ -1299,11 +1308,19 @@
     if (CFG.connectionSpoof !== false && navigator.connection &&
         typeof NetworkInformation !== "undefined" && NetworkInformation.prototype) {
       const C = NetworkInformation.prototype;
-      defGetter(C, "effectiveType", () => "4g");
-      defGetter(C, "rtt", () => 50);
-      defGetter(C, "downlink", () => 10);
-      defGetter(C, "saveData", () => false);
-      defGetter(C, "type", () => "wifi");
+      // nano-02: only override a property the platform ALREADY exposes, and
+      // only with a self-consistent set. Forcing rtt/downlink on a browser that
+      // reports them as undefined (Chrome on desktop exposes neither) invented
+      // a "4g / 50ms / 10Mbps" combo that no real connection reports, and the
+      // old values were byte-identical for every user. effectiveType and saveData
+      // are the two fields Chrome actually emits; type is left native.
+      for (const prop of ["effectiveType", "rtt", "downlink", "saveData"]) {
+        let exists = false;
+        try { exists = Object.getOwnPropertyDescriptor(C, prop) !== undefined; } catch (e) {}
+        if (!exists) continue;
+        if (prop === "effectiveType") defGetter(C, "effectiveType", () => "4g");
+        else if (prop === "saveData") defGetter(C, "saveData", () => false);
+      }
     }
 
     // --- 14. PERMISSIONS / MEDIA DEVICES / STORAGE / SHARE ---

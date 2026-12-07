@@ -826,6 +826,20 @@ function getGeoProfile(countryCode) {
   };
 }
 
+function buildLanguages(primaryLang) {
+  // navigator.languages must be a list of DISTINCT tags, most preferred first.
+  // Building it as [locale, "en-US"] produced ["en-US","en-US"] whenever the
+  // exit country's locale WAS en-US - a duplicated entry that no stock Chrome
+  // ever reports and a one-line "you are spoofing" tell. De-duplicate and fall
+  // back to the language's base tag so the list is always valid.
+  const prim = validLang(primaryLang) ? primaryLang : "en-US";
+  const base = prim.split("-")[0];
+  const out = [prim];
+  if (base && base !== prim && !out.includes(base)) out.push(base);
+  if (!out.includes("en-US")) out.push("en-US");
+  return [...new Set(out)];
+}
+
 function buildAcceptLanguage(primaryLang) {
   const base = primaryLang.split("-")[0];
   const region = primaryLang.split("-")[1] || "";
@@ -872,7 +886,7 @@ function effectiveProfile(settings, measuredExit) {
     return {
       timezone: measuredTz || geo.timezone,
       language: geo.locale,
-      languages: [geo.locale, "en-US"],
+      languages: buildLanguages(geo.locale),
       acceptLanguage: geo.acceptLanguage,
       geolocation: geoMode,
       geoLat: geoMode === "proxy" ? spotLat : null,
@@ -911,7 +925,7 @@ function effectiveProfile(settings, measuredExit) {
   return {
     timezone: validTz(tz) ? tz : "UTC",
     language: validLang(lang) ? lang : "en-US",
-    languages: validLang(lang) ? [lang, "en-US"] : ["en-US"],
+    languages: buildLanguages(validLang(lang) ? lang : "en-US"),
     acceptLanguage: buildAcceptLanguage(validLang(lang) ? lang : "en-US"),
     geolocation: geoMode,
     geoLat: null, geoLng: null,
@@ -2458,7 +2472,7 @@ async function broadcastSpoofConfig(profile, settings, measuredExit) {
           autoProfile: settings.spoof?.autoProfile !== false,
           timezone: siteCfg.timezone,
           language: siteCfg.language,
-          languages: siteCfg.languages || [siteCfg.language, "en-US"],
+          languages: siteCfg.languages || buildLanguages(siteCfg.language),
           acceptLanguage: siteCfg.acceptLanguage,
           geolocation: siteCfg.geolocation,
           geoLat: siteCfg.geoLat,
@@ -3531,7 +3545,7 @@ async function injectContentScript(tabId, frameId = 0, frameUrl = null) {
       autoProfile: settings.spoof?.autoProfile !== false,
       timezone: siteCfg.timezone,
       language: siteCfg.language,
-      languages: siteCfg.languages || [siteCfg.language, "en-US"],
+      languages: siteCfg.languages || buildLanguages(siteCfg.language),
       acceptLanguage: siteCfg.acceptLanguage,
       geolocation: siteCfg.geolocation,
       geoLat: siteCfg.geoLat,
@@ -3692,6 +3706,7 @@ function __hooks() {
     effectiveProfile,
     getGeoProfile,
     buildAcceptLanguage,
+    buildLanguages,
     getSettings,
     getRuntime,
     applyAll,

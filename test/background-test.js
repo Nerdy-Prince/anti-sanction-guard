@@ -874,6 +874,24 @@ async function main() {
     ok(dc.datacenterOrg === true, "classifier flags a datacenter owner");
   }
 
+  // ---- navigator.languages must never repeat an entry ----
+  console.log("languages list");
+  {
+    const en = hooks.buildLanguages("en-US");
+    ok(en.length === new Set(en).size, "en-US languages list has no duplicate (was [en-US,en-US])");
+    ok(en[0] === "en-US", "en-US languages list leads with the primary tag");
+    const de = hooks.buildLanguages("de-DE");
+    ok(de.length === new Set(de).size && de[0] === "de-DE", "de-DE languages list is distinct and ordered");
+    const bad = hooks.buildLanguages("not-a-locale");
+    ok(bad.length === new Set(bad).size && bad.includes("en-US"), "invalid locale falls back to a distinct en-US list");
+    // The profile built from an en-US exit must not carry the duplicate either.
+    const s2 = await hooks.getSettings();
+    s2.spoof = Object.assign({}, s2.spoof, { autoProfile: true });
+    const prof = hooks.effectiveProfile(s2, { countryCode: "US", timezone: "America/New_York" });
+    ok(Array.isArray(prof.languages) && prof.languages.length === new Set(prof.languages).size,
+      "US-exit profile languages have no duplicate");
+  }
+
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");
   if (failures) process.exit(1);
 }
