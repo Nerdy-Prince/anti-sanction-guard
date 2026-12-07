@@ -29,6 +29,13 @@ const ALLOWED_URLS = [
   "https://ipinfo.io/",
   "https://api.ipify.org",
   "https://ifconfig.me/",
+  // Exit-node quality checks: public registry (RDAP) + org lookup, on demand.
+  "https://rdap.org/",
+  "https://rdap.arin.net/",
+  "https://rdap.db.ripe.net/",
+  "https://rdap.apnic.net/",
+  "https://rdap.lacnic.net/",
+  "https://rdap.afrinic.net/",
   // Loopback only: local proxy auto-detect probes never leave the machine.
   "http://127.0.0.1:",
   "http://localhost:"

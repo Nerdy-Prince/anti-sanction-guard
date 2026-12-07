@@ -429,7 +429,66 @@ function render(r) {
     sealTag.hidden = !sealed;
   }
 
-  lastStatus = r;
+  lastStatus = r;}
+
+// ---- Exit-node quality panel -------------------------------------------
+// Renders the public-record facts a site can read about the exit IP. Colour
+// rules: a mismatch between the registered and the geographical country, a
+// registry/hostname that names a VPN, or a datacenter owner are all warnings.
+function renderQuality(q) {
+  const list = $("qualityList");
+  if (!list) return;
+  list.innerHTML = "";
+  const row = (label, value, cls) => {
+    const li = document.createElement("li");
+    li.className = `check-item ${cls || ""}`;
+    li.innerHTML = `<span class="check-label"><span class="check-text">${label}</span></span>` +
+      `<span class="check-status ${cls || ""}">${value}</span>`;
+    list.appendChild(li);
+  };
+  if (!q || !q.ok) {
+    row("Could not read the exit's public record", "UNKNOWN", "warn");
+    return;
+  }
+  const exitCountry = (lastStatus && lastStatus.exitCountry) || "";
+  // 1. registered vs geographical country
+  if (q.registeredCountry) {
+    if (exitCountry && q.registeredCountry !== exitCountry) {
+      row(`Registered to ${q.registeredCountry} but the exit geolocates to ${exitCountry}`,
+        "MISMATCH", "fail");
+    } else {
+      row(`Registered country ${q.registeredCountry}`, "MATCH", "pass");
+    }
+  } else {
+    row("Registered country", "UNKNOWN", "warn");
+  }
+  // 2. registry name
+  if (q.registryName) {
+    row(`Registry block name: ${q.registryName}`, q.flags && q.flags.registryNamesVpn ? "GIVEAWAY" : "OK",
+      q.flags && q.flags.registryNamesVpn ? "fail" : "pass");
+  }
+  // 3. owner / org
+  if (q.company) {
+    row(`Owner (org): ${q.company}`, q.flags && q.flags.datacenterOrg ? "DATACENTER" : "OK",
+      q.flags && q.flags.datacenterOrg ? "warn" : "pass");
+  }
+  // 4. verdict
+  const bad = q.flags && (q.flags.registryNamesVpn || q.flags.hostnameNamesVpn);
+  const susp = bad || (q.flags && q.flags.datacenterOrg) ||
+    (q.registeredCountry && exitCountry && q.registeredCountry !== exitCountry);
+  row(susp ? "This exit looks like a commercial VPN to a site" : "This exit looks clean on public records",
+    susp ? "SUSPICIOUS" : "CLEAN", susp ? "warn" : "pass");
+}
+
+function runQualityCheck() {
+  const btn = $("btnQuality");
+  if (!btn) return;
+  const idle = btn.textContent;
+  btn.textContent = "…";
+  send({ type: "EXIT_QUALITY", ip: (lastStatus && lastStatus.exitIp) || null }).then((resp) => {
+    btn.textContent = idle;
+    renderQuality(resp && resp.quality);
+  });
 }
 
 // Send one command and flash the button text. The button is never disabled
@@ -566,6 +625,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   // request and restores itself, so a slow worker can never freeze it.
   bindAction($("btnProbe"), "PROBE_NOW", "SCANNING...");
   bindAction($("btnGeo"), "REFRESH_GEO", "REFRESHING...");
+  const qualityBtn = $("btnQuality");
+  if (qualityBtn) qualityBtn.addEventListener("click", runQualityCheck);
 
   $("btnOptions").addEventListener("click", () => {
     try { chrome.runtime.openOptionsPage(); } catch (e) {}

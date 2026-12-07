@@ -844,6 +844,36 @@ async function main() {
     !folded.bypass.includes("localhost") && !folded.bypass.some((b) => b.startsWith("*.")),
     "a proxy.bypass edit wins and is normalised into the engine's top-level bypass");
 
+  // ---- exit-node quality: RDAP parser + classifier ----
+  console.log("exit-node quality");
+  {
+    // ARIN-style: top-level name, registrant vCard address ends in a country name
+    const arin = {
+      name: "MOZILLA-FIREFOX-VPN", handle: "NET-63-245-216-0-1",
+      entities: [{ handle: "C11440135", roles: ["registrant"],
+        vcardArray: ["vcard", [["fn", {}, "text", "Mozilla Corporation"],
+          ["adr", { label: "149 NEW MONTGOMERY ST\nSAN FRANCISCO\nCA\n94105\nUnited States" }, "text", []]]] }]
+    };
+    ok(hooks.registeredCountryFromRdap(arin) === "US",
+      "RDAP parser reads the registrant country from the vCard address (United States -> US)");
+    // RIPE-style: top-level two-letter country
+    ok(hooks.registeredCountryFromRdap({ name: "MOZILLA-FIREFOX-VPN", country: "US" }) === "US",
+      "RDAP parser reads a top-level two-letter country");
+    ok(hooks.registeredCountryFromRdap({ name: "X" }) === null,
+      "RDAP parser returns null when no country is present");
+
+    const vpn = hooks.classifyExitQuality({ name: "MOZILLA-FIREFOX-VPN" }, "Mozilla Corporation", "ip-1.2.3.4.vpn.firefox.com");
+    ok(vpn.registryNamesVpn === true, "classifier flags a registry name that contains 'vpn'");
+    ok(vpn.hostnameNamesVpn === true, "classifier flags a *.vpn.* hostname");
+
+    const clean = hooks.classifyExitQuality({ name: "RESIDENTIAL-POOL" }, "Comcast Cable", "c-1-2-3-4.hsd1.il.comcast.net");
+    ok(clean.registryNamesVpn === false && clean.hostnameNamesVpn === false,
+      "classifier clears a plain residential-looking block/hostname");
+
+    const dc = hooks.classifyExitQuality({ name: "DIGITALOCEAN-14" }, "DigitalOcean, LLC", "1.2.3.4");
+    ok(dc.datacenterOrg === true, "classifier flags a datacenter owner");
+  }
+
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");
   if (failures) process.exit(1);
 }

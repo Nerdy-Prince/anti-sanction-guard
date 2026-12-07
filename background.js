@@ -1142,10 +1142,181 @@ const EXIT_ENDPOINTS = [
   { url: "https://api.ipify.org?format=json", parse: (d) => ({ ip: d.ip }) }
 ];
 
+// ================================================================
+// EXIT-NODE QUALITY: registered country + registry name
+// ================================================================
+// A site can tell a commercial VPN exit from a clean residential line long
+// before it looks at the fingerprint. The two cheapest, most damning signals
+// are PUBLIC and cost nothing to check:
+//
+//   1. "registered country" - the country the IP BLOCK is legally registered
+//      under (WHOIS/RDAP). It follows the owning company's head office, not the
+//      server. Mozilla's Firefox VPN block, for example, is registered in the
+//      US while the exit sits in Munich: a geo DB that reports the registry
+//      country (freeipapi.com does) then says "United States" for an IP every
+//      other DB places in Germany - exactly the mismatch a user sees as
+//      "some sites think I'm American".
+//   2. the registry name / hostname - "MOZILLA-FIREFOX-VPN" or
+//      "ip-N-N-N-N.vpn.firefox.com" names the provider outright.
+//
+// None of this can be hidden from inside the browser: it is a property of the
+// IP itself. The extension can only measure it and tell the user their exit is
+// cheap and well-known. That is what this section does.
+
+// name -> ISO code, for RDAP responses that carry a country NAME rather than a
+// two-letter code (ARIN returns codes; RIPE sometimes returns names).
+const NAME_TO_ISO = {
+  "united states": "US", "united states of america": "US", "deutschland": "DE",
+  "germany": "DE", "united kingdom": "GB", "great britain": "GB", "netherlands": "NL",
+  "france": "FR", "switzerland": "CH", "sweden": "SE", "singapore": "SG", "japan": "JP",
+  "canada": "CA", "australia": "AU", "russia": "RU", "russian federation": "RU",
+  "iran": "IR", "italy": "IT", "spain": "ES", "poland": "PL", "finland": "FI",
+  "norway": "NO", "denmark": "DK", "belgium": "BE", "austria": "AT", "ireland": "IE",
+  "turkey": "TR", "india": "IN", "brazil": "BR", "south korea": "KR", "hong kong": "HK"
+};
+
+// Walk an RDAP document and pull the registration country. The country lives in
+// different shapes depending on the registry, so try the top-level field first,
+// then recurse into entities looking for a country field or a vCard address
+// whose last line is a country name.
+function registeredCountryFromRdap(doc) {
+  if (!doc || typeof doc !== "object") return null;
+  if (typeof doc.country === "string" && /^[A-Za-z]{2}$/.test(doc.country)) {
+    return doc.country.toUpperCase();
+  }
+  const found = [];
+  const walk = (o) => {
+    if (!o || typeof o !== "object") return;
+    if (Array.isArray(o)) { o.forEach(walk); return; }
+    if (typeof o.country === "string") found.push(o.country);
+    if (typeof o.label === "string") found.push(o.label);
+    for (const k of Object.keys(o)) walk(o[k]);
+  };
+  walk(doc.entities);
+  for (const s of found) {
+    if (/^[A-Za-z]{2}$/.test(s)) return s.toUpperCase();
+    const lines = String(s).split("\n").map((x) => x.trim()).filter(Boolean);
+    const last = lines[lines.length - 1];
+    if (last && NAME_TO_ISO[last.toLowerCase()]) return NAME_TO_ISO[last.toLowerCase()];
+  }
+  return null;
+}
+
+// The five IANA RIRs. Each serves RDAP at a known path and returns
+// access-control-allow-origin: *, so the in-browser fetch can read the record
+// directly. Asking rdap.org instead cost an extra cross-registry 302 that the
+// proxy round trip did not follow, which silently emptied this check.
+async function rdapGet(base, ip, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(base + encodeURIComponent(ip), {
+      headers: { accept: "application/rdap+json" }, signal: controller.signal,
+      cache: "no-store", credentials: "omit"
+    });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Ask RDAP for the registration facts of an IP. The five RIRs are tried in a
+// fixed order; the one that owns the block answers 200, the others 404 (or the
+// wrong record), so the first parseable document wins. Every registry reflects
+// the live record and needs no API key.
+async function probeRegistry(ip, timeoutMs = EXIT_PROBE_TIMEOUT_MS) {
+  if (!ip) return null;
+  const RIRS = [
+    "https://rdap.arin.net/registry/ip/",
+    "https://rdap.db.ripe.net/ip/",
+    "https://rdap.apnic.net/ip/",
+    "https://rdap.lacnic.net/rdap/ip/",
+    "https://rdap.afrinic.net/rdap/ip/"
+  ];
+  const docs = await Promise.all(RIRS.map((b) => rdapGet(b, ip, timeoutMs)));
+  for (const doc of docs) {
+    if (!doc) continue;
+    const parsed = {
+      name: typeof doc.name === "string" ? doc.name : null,
+      handle: typeof doc.handle === "string" ? doc.handle : null,
+      country: registeredCountryFromRdap(doc),
+      source: "rdap"
+    };
+    // A document with a name or a country is the real owner's answer.
+    if (parsed.name || parsed.country) return parsed;
+  }
+  return null;
+}
+
+// Pull an ASN / company name out of the geo endpoints the extension already
+// uses. ipwho.is exposes connection.org/isp; ipapi.co exposes org. This is the
+// "who owns the IP" string a site reads as well.
+async function probeCompany(ip, timeoutMs = EXIT_PROBE_TIMEOUT_MS) {
+  if (!ip) return null;
+  const probes = [
+    { url: "https://ipwho.is/" + encodeURIComponent(ip),
+      parse: (d) => (d && d.success === false ? null : ((d.connection || {}).org || (d.connection || {}).isp || null)) },
+    { url: "https://ipapi.co/" + encodeURIComponent(ip) + "/json/",
+      parse: (d) => (d && !d.error ? (d.org || d.asn || null) : null) }
+  ];
+  const results = await Promise.all(probes.map(async (p) => {
+    const c = new AbortController();
+    const t = setTimeout(() => c.abort(), timeoutMs);
+    try {
+      const r = await fetch(p.url, { signal: c.signal, cache: "no-store", credentials: "omit" });
+      if (!r.ok) return null;
+      return p.parse(await r.json());
+    } catch (e) { return null; } finally { clearTimeout(t); }
+  }));
+  return results.find((x) => typeof x === "string" && x) || null;
+}
+
+// Heuristics a site would use on the registry/hostname/company strings. Each is
+// a small, explainable flag rather than a black-box score, so the popup can say
+// WHY an exit looks commercial.
+const VPN_NAME_HINTS = ["vpn", "proxy", "tunnel", "hide", "anonymous", "nord", "express",
+  "surfshark", "cyberghost", "mullvad", "proton", "windscribe", "privateinternetaccess",
+  "datacenter", "hosting", "cloud", "server", "m247", "leaseweb", "digitalocean", "vultr",
+  "linode", "ovh", "hetzner", "contabo", "choopa", "sharktech", "quadranet"];
+const DATACENTER_HINTS = ["digitalocean", "vultr", "linode", "ovh", "hetzner", "contabo",
+  "m247", "leaseweb", "choopa", "quadranet", "amazon", "aws", "google cloud", "microsoft",
+  "azure", "oracle", "fastly", "cloudflare", "akamai", "limelight"];
+
+function classifyExitQuality(reg, company, host) {
+  const hay = [(reg && reg.name) || "", company || "", host || ""].join(" ").toLowerCase();
+  const flags = {
+    registryNamesVpn: VPN_NAME_HINTS.some((h) => hay.includes(h)),
+    datacenterOrg: DATACENTER_HINTS.some((h) => hay.includes(h)),
+    // A *.vpn.* / *.proxy.* PTR is a one-line giveaway.
+    hostnameNamesVpn: /(^|\.)(vpn|proxy|tunnel|relay)\./i.test(String(host || ""))
+  };
+  return flags;
+}
+
+// Full exit-node quality snapshot for an IP, used by the popup button. Built to
+// never throw: a failed sub-check returns null and the popup shows "unknown".
+async function exitNodeQuality(ip) {
+  if (!ip) return { ok: false, error: "no exit ip" };
+  const [reg, company] = await Promise.all([probeRegistry(ip), probeCompany(ip)]);
+  const flags = classifyExitQuality(reg, company, ip);
+  return {
+    ok: true,
+    ip,
+    registeredCountry: reg ? reg.country : null,
+    registryName: reg ? reg.name : null,
+    registryHandle: reg ? reg.handle : null,
+    company: company || null,
+    flags,
+    checkedAt: Date.now()
+  };
+}
+
+
 // Country-only lookup for the one case a full provider list cannot cover: every
-// rich endpoint failed and only the address endpoint answered. Without this the
-// cycle had an IP but no country, which the probe read as "tunnel failed" - a
-// kill-switch for a perfectly healthy proxy just because a geo API was slow.
+// rich endpoint failed and only the address endpoint answered.
 async function lookupCountryForIp(ip, timeoutMs = EXIT_PROBE_TIMEOUT_MS) {
   if (!ip) return null;
   const ipPath = encodeURIComponent(ip);
@@ -3054,8 +3225,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: true, runtime: rt });
           break;
         }
-        case "SCAN_LOCAL_PROXY": {
-          const ports = await probeLocalProxyPorts();
+        case "EXIT_QUALITY": {
+          // Runs on demand from the popup: asks RDAP + an org endpoint about the
+          // current exit IP and reports what a site can learn from public
+          // records alone. Never cached in runtime - it is an explicit check.
+          const rtNow = await getRuntime();
+          const ip = msg.ip || rtNow.exitIp || null;
+          const quality = await exitNodeQuality(ip);
+          sendResponse({ ok: true, quality });
+          break;
+        }
+        case "SCAN_LOCAL_PROXY": {          const ports = await probeLocalProxyPorts();
           sendResponse({
             ok: true,
             ports,
@@ -3490,6 +3670,10 @@ function __hooks() {
     DNR_PROBE_ALLOW_ID,
     PROBE_DOMAINS,
     getInstallId,
+    registeredCountryFromRdap,
+    classifyExitQuality,
+    exitNodeQuality,
+    probeRegistry,
     PROBE_ALARM,
     VPN_CHECK_ALARM,
     DNR_RESOURCE_TYPES,

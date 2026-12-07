@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 
 const CHROME = process.env.ASG_CHROME;
-const EXT = "/home/nerdy-prince/.gemini/antigravity/scratch/anti-sanction-guard-v3";
+const EXT = "/home/nerdy-prince/Documents/Default Project/anti-sanction-guard-v3";
 const PROF = path.join(os.tmpdir(), "asg-featcheck-profile");
 const PORT = 9338;
 
