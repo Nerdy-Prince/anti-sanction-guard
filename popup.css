@@ -151,6 +151,23 @@
 }
 .hero .chip .dot { margin-top: 4px; }
 
+/* Kill-switch seal tag: only visible while the block rule is actually armed.
+   Sits under the status chip, never overlapping it, so the layout stays within
+   the popup width in both states. */
+.hero-side .seal-tag {
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: var(--r-sm);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
+  color: var(--red);
+  border: 1px solid var(--red-dim, var(--line-2));
+  background: var(--bad-soft, transparent);
+  white-space: nowrap;
+}
+
 .hero-meta { display: flex; flex-direction: column; gap: 0; min-width: 0; }
 .hm-row {
   display: flex;

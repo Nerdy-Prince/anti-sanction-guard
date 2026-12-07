@@ -68,6 +68,15 @@ const CHECK_META = {
   profile: "Geo-Profile Consistency"
 };
 
+// How the tunnel was recognised, in plain words, appended to the VPN banner.
+const VPN_METHOD_NOTE = {
+  "interface": "adapter",
+  "exit-ip": "foreign exit IP",
+  "system-proxy-extension": "another extension holds the proxy",
+  "interface-unverified": "adapter seen, exit unverified",
+  "interface-leak": "adapter up but exit is local"
+};
+
 let lastStatus = null;
 let clockTimer = null;
 let field = null;
@@ -385,25 +394,39 @@ function render(r) {
     wr.style.color = "var(--faint)";
   }
 
-  // VPN Banner
+  // VPN Banner. The detection METHOD is surfaced too: a user who sees
+  // "SYSTEM VPN DETECTED" deserves to know whether it was a real adapter, a
+  // foreign exit IP, or another extension holding the proxy - the three have
+  // different failure modes when something goes wrong.
   const vpnBanner = $("vpnBanner");
   if (r.vpnDetected) {
     vpnBanner.hidden = false;
     const vpnDetail = $("vpnDetail");
     const vpnChip = $("vpnChip");
+    const method = VPN_METHOD_NOTE[r.vpnMethod] || "";
     if (r.vpnAdapterActive) {
-      vpnDetail.textContent = `Full-tunnel active via ${interfaceLabel(r.vpnInterface)} — profile adapted to ${COUNTRY_EN[r.vpnExitCountry] || r.vpnExitCountry || "exit node"}`;
+      vpnDetail.textContent = `Full-tunnel active via ${interfaceLabel(r.vpnInterface)} — profile adapted to ${COUNTRY_EN[r.vpnExitCountry] || r.vpnExitCountry || "exit node"}${method ? " · " + method : ""}`;
       vpnChip.className = "chip up";
       vpnChip.querySelector(".dot").style.background = "var(--cyan)";
       vpnChip.querySelector("span:last-child").textContent = "ADAPTED";
     } else {
-      vpnDetail.textContent = `Full-tunnel detected via ${interfaceLabel(r.vpnInterface)} — adapting profile…`;
+      vpnDetail.textContent = `Tunnel detected via ${interfaceLabel(r.vpnInterface)} — adapting profile…${method ? " · " + method : ""}`;
       vpnChip.className = "chip warmup";
       vpnChip.querySelector(".dot").style.background = "var(--amber)";
       vpnChip.querySelector("span:last-child").textContent = "ADAPTING";
     }
   } else {
     vpnBanner.hidden = true;
+  }
+
+  // Kill-switch indicator: when the block rule is actually armed, say so next
+  // to the status chip. Without it a user whose sites are erroring has no way
+  // to tell "the guard sealed the browser on purpose" from "the internet is
+  // broken". Reads the same runtime flag the engine writes, not a guess.
+  const sealTag = $("killSwitchTag");
+  if (sealTag) {
+    const sealed = state === "down";
+    sealTag.hidden = !sealed;
   }
 
   lastStatus = r;

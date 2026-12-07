@@ -1,4 +1,4 @@
-# AntiSanction Guard v2 — Design Contract
+# AntiSanction Guard v3 — Design Contract
 
 This file is the inventory the redesign was built against. Everything the
 frozen logic (`background.js`, `spoof.js`, `manifest.json`, `test/`) depends on

@@ -1179,18 +1179,20 @@
     // machine runs at 125% would be a textbook internal contradiction.
     if (CFG.screenResolutionSpoof) {
       const S = Screen.prototype;
-      // Never claim a screen SMALLER than the real one. window.innerWidth is
-      // left native by design (forcing it would break layout), so a spoofed
-      // screen.width below the real viewport produced "window wider than the
-      // screen" - a one-line contradiction any page can compute from
-      // screen.width vs innerWidth. If the profile's size is smaller than what
-      // the machine actually has, keep the machine's size instead.
-      const realSW = (() => { try { return Number(window.screen && window.screen.width) || 0; } catch (e) { return 0; } })();
-      const realSH = (() => { try { return Number(window.screen && window.screen.height) || 0; } catch (e) { return 0; } })();
-      const sw = (typeof CFG.screenWidth === "number" && CFG.screenWidth >= realSW) ? CFG.screenWidth
-        : (realSW || CFG.screenWidth);
-      const sh = (typeof CFG.screenHeight === "number" && CFG.screenHeight >= realSH) ? CFG.screenHeight
-        : (realSH || CFG.screenHeight);
+      // Never claim a screen SMALLER than the live viewport. window.innerWidth
+      // is deliberately left native (forcing it would break layout), so a
+      // spoofed screen.width below the real viewport produced "window wider
+      // than the screen" - a one-line contradiction any page can compute from
+      // screen.width vs innerWidth. Keep the machine's viewport as the floor;
+      // anything at or above it is a safe spoof. (Real screen.width is not used
+      // as the floor because down-sizing the reported screen is a common,
+      // intentional anti-fingerprinting move and is not itself impossible.)
+      const innerW = (() => { try { return Number(window.innerWidth) || 0; } catch (e) { return 0; } })();
+      const innerH = (() => { try { return Number(window.innerHeight) || 0; } catch (e) { return 0; } })();
+      const sw = (typeof CFG.screenWidth === "number" && CFG.screenWidth >= innerW) ? CFG.screenWidth
+        : (innerW || CFG.screenWidth);
+      const sh = (typeof CFG.screenHeight === "number" && CFG.screenHeight >= innerH) ? CFG.screenHeight
+        : (innerH || CFG.screenHeight);
       const availH = (typeof CFG.screenAvailHeight === "number" && CFG.screenAvailHeight > 0 && CFG.screenAvailHeight <= sh)
         ? CFG.screenAvailHeight
         : sh;   // auto-hidden taskbar: Chrome reports availHeight === height

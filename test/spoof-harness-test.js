@@ -715,6 +715,49 @@ async function main() {
   ok(!/[\u0600-\u06FF]/.test(spoofSrc), "spoof.js contains no Persian strings");
   ok(!/Tehran|fa-IR|Asia\/Tehran/i.test(spoofSrc), "spoof.js contains no Iran markers");
 
+  // ---- 9. per-install salt changes the noise, but two installs with the SAME
+  // profile must perturb differently (a cross-user identifier otherwise), while
+  // one install stays stable (already locked in section 6). ----
+  console.log("install salt");
+  {
+    const wA = makeWorld({ canvas: true });
+    wA.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, { canvasNoise: true, installId: "aaaaaaaaaaaaaaaa" }));
+    const outA = wA.CanvasRenderingContext2D.prototype.getImageData.call(
+      { getImageData: null }, 0, 0, 4, 2);
+    const wB = makeWorld({ canvas: true });
+    wB.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, { canvasNoise: true, installId: "bbbbbbbbbbbbbbbb" }));
+    const outB = wB.CanvasRenderingContext2D.prototype.getImageData.call(
+      { getImageData: null }, 0, 0, 4, 2);
+    let differs = false;
+    for (let i = 0; i < outA.data.length; i++) {
+      if (outA.data[i] !== outB.data[i]) { differs = true; break; }
+    }
+    ok(differs, "two installs with the same profile perturb the canvas differently");
+  }
+
+  // ---- 10. the reported screen must never be smaller than the live viewport
+  // (window.innerWidth/H are left native, so a smaller screen is a one-line
+  // contradiction: window wider than the screen). ----
+  console.log("screen coherence");
+  {
+    const ws = makeWorld();
+    ws.window.innerWidth = 1440;
+    ws.window.innerHeight = 900;
+    ws.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, {
+      screenResolutionSpoof: true, screenWidth: 1280, screenHeight: 720
+    }));
+    ok(ws.screen.width >= 1440 && ws.screen.height >= 900,
+      "screen never reported smaller than the live viewport (" + ws.screen.width + "x" + ws.screen.height + ")");
+    const ws2 = makeWorld();
+    ws2.window.innerWidth = 1440;
+    ws2.window.innerHeight = 900;
+    ws2.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, {
+      screenResolutionSpoof: true, screenWidth: 2560, screenHeight: 1440
+    }));
+    ok(ws2.screen.width === 2560 && ws2.screen.height === 1440,
+      "a larger profile screen is honoured verbatim");
+  }
+
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");
   if (failures) process.exit(1);
 }

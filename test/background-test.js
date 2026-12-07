@@ -343,6 +343,18 @@ async function main() {
   console.log("probe down");
   ok(rt.tunnelState === "down", "tunnel state = down after tolerance");
   ok(env.dynamicRules.some((r) => r.id === hooks.DNR_BLOCK_ID), "kill-switch block ACTIVE while down");
+  // The recovery probes must survive the block; otherwise the block is
+  // permanent by construction (the tunnel can never be seen healthy again).
+  {
+    const allow = env.dynamicRules.find((r) => r.id === hooks.DNR_PROBE_ALLOW_ID);
+    ok(allow && allow.action && allow.action.type === "allow" &&
+      allow.priority > (env.dynamicRules.find((r) => r.id === hooks.DNR_BLOCK_ID) || {}).priority,
+      "a higher-priority allow rule keeps the probe endpoints reachable while the block is armed");
+    ok(allow && Array.isArray(allow.condition?.requestDomains) &&
+      allow.condition.requestDomains.indexOf("ipapi.co") !== -1 &&
+      allow.condition.requestDomains.indexOf("api.ipify.org") !== -1,
+      "probe allow rule covers the exit/geo endpoints");
+  }
   const blockRuleObj = env.dynamicRules.find((r) => r.id === hooks.DNR_BLOCK_ID);
   const excluded = blockRuleObj?.condition?.excludedRequestDomains || [];
   console.log("  DEBUG: excludedRequestDomains =", JSON.stringify(excluded));
@@ -425,6 +437,17 @@ async function main() {
   ok(site.language === "ru-RU", "foreign site lang = exit lang");
   ok(site.geoLat === 55.7558, "foreign site geo = exit coords");
   ok(site.geoMode === "proxy", "geolocation mode = proxy coords");
+  // The config the page actually receives reads `geolocation`, not `geoMode`.
+  // computeSiteCfg used to publish only geoMode, so this field was undefined
+  // and "block" never reached spoof.js (the real geolocation was revealed on a
+  // host the user had asked to block). Lock the canonical name too.
+  ok(site.geolocation === "proxy", "site config publishes the canonical `geolocation` field");
+  {
+    const blocked = Object.assign({}, s, { spoof: Object.assign({}, s.spoof, { geolocation: "block" }) });
+    const bSite = hooks.computeSiteCfg("google.com", blocked, rt);
+    ok(bSite.geolocation === "block" && bSite.geoMode === "block",
+      "\"block\" geolocation reaches the page config under both field names");
+  }
   // Store the measuredExit structure that effectiveProfile expects
   rt.measuredExit = {
     countryCode: rt.exitCountry,
@@ -710,6 +733,22 @@ async function main() {
   const mid = hooks.protectionPreset(hooks.DEFAULT_PROTECTION_LEVEL);
   ok(!mid.clientRectsNoise && !mid.fontNoise && !mid.webglSpoof && !mid.screenSpoof,
     "mid level touches no layout, geometry or GPU string a site could break on");
+  // Chrome caps navigator.deviceMemory at 8; a profile reporting 16 or 32 is an
+  // impossible value on any platform and therefore a tell. Every profile that
+  // ships a deviceMemory must stay within the values Chrome can actually emit.
+  {
+    const ALLOWED_MEM = [0.25, 0.5, 1, 2, 4, 8];
+    const badProfiles = Object.entries(hooks.GEO_PROFILES)
+      .filter(([, p]) => p.deviceMemory !== undefined && !ALLOWED_MEM.includes(p.deviceMemory))
+      .map(([cc, p]) => cc + "=" + p.deviceMemory);
+    ok(badProfiles.length === 0,
+      "no geo profile reports an impossible deviceMemory (" + badProfiles.join(", ") + ")");
+    const badCores = Object.entries(hooks.GEO_PROFILES)
+      .filter(([, p]) => p.hardwareConcurrency !== undefined &&
+        (!Number.isInteger(p.hardwareConcurrency) || p.hardwareConcurrency < 1))
+      .map(([cc, p]) => cc + "=" + p.hardwareConcurrency);
+    ok(badCores.length === 0, "every geo profile reports a positive integer core count");
+  }
   ok(mid.canvasNoise && mid.audioNoise && mid.webrtcMask,
     "mid level still hides canvas, audio and WebRTC candidates");
   const max = hooks.protectionPreset(10);

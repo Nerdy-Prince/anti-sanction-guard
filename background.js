@@ -43,6 +43,17 @@ const INSTALL_ID_KEY = "asg-install-id";
 const DNR_BLOCK_ID = 100;
 const DNR_AL_ID = 101;
 const DNR_UA_ID = 102;
+// Explicit allow rules for the probe endpoints. The block rule exempts the
+// extension's own requests via excludedInitiatorDomains, but that semantics is
+// not something this project can verify from here, and a block that also stops
+// the recovery probes is unrecoverable by design (the tunnel can never be seen
+// as healthy again). A dedicated allow rule with a higher priority than the
+// block makes recovery independent of who the initiator is reported to be.
+const DNR_PROBE_ALLOW_ID = 103;
+const PROBE_DOMAINS = [
+  "ipapi.co", "ipwho.is", "ipinfo.io", "ifconfig.me", "api.ipify.org",
+  "cloudflare.com", "www.cloudflare.com"
+];
 const PROBE_ALARM = "asg-probe";
 const VPN_CHECK_ALARM = "asg-vpn-check";
 
@@ -953,8 +964,10 @@ const EXIT_PROBE_TIMEOUT_MS = 4000;
 const FAST_GEO_TIMEOUT_MS = 900;
 // A measured exit stays usable for this long. The probe alarm re-measures
 // every few seconds anyway; this only exists so a toggle or popup open
-// never has to wait for a network round trip.
-const EXIT_CACHE_TTL_MS = 10 * 60 * 1000;
+// never has to wait for a network round trip. Kept short (2 min, down from
+// 10) because a user who switches server would otherwise see the previous
+// country's timezone/language on the page for up to the old TTL.
+const EXIT_CACHE_TTL_MS = 2 * 60 * 1000;
 
 // Interface names are the reliable VPN signal across platforms. On Windows
 // chrome.system.network reports the adapter's own name (there is NO `type`
@@ -1668,16 +1681,28 @@ async function setBlock(block, bypass, compatList) {
             excludedRequestDomains: allExcludedDomains.length ? allExcludedDomains : ["ir", "digikala.com"],
             excludedInitiatorDomains: [chrome.runtime.id]
           }
+        },
+        // A positive allow for the probe hosts, outranking the block, so the
+        // recovery probes can never be caught by the very block they exist to
+        // lift. blockExemptDomains can never add these: they are foreign hosts.
+        {
+          id: DNR_PROBE_ALLOW_ID,
+          priority: 100001,
+          action: { type: "allow" },
+          condition: {
+            resourceTypes: DNR_RESOURCE_TYPES,
+            requestDomains: PROBE_DOMAINS
+          }
         }],
         // Only the block rule is ours to replace here. The header rule must
         // survive: nothing re-installs it on the probe-failure paths, so
         // removing it here left a page loading with the spoofed JS identity and
         // the machine's real Accept-Language until the next applyAll.
-        removeRuleIds: [DNR_BLOCK_ID]
+        removeRuleIds: [DNR_BLOCK_ID, DNR_PROBE_ALLOW_ID]
       });
     } else {
       await chrome.declarativeNetRequest.updateDynamicRules({
-        removeRuleIds: [DNR_BLOCK_ID]
+        removeRuleIds: [DNR_BLOCK_ID, DNR_PROBE_ALLOW_ID]
       });
     }
     return true;
@@ -1688,7 +1713,7 @@ async function setBlock(block, bypass, compatList) {
       // missing user exemption is a minor annoyance; a missing block is a leak.
       try {
         await chrome.declarativeNetRequest.updateDynamicRules({
-          removeRuleIds: [DNR_BLOCK_ID],
+          removeRuleIds: [DNR_BLOCK_ID, DNR_PROBE_ALLOW_ID],
           addRules: [{
             id: DNR_BLOCK_ID,
             priority: 100000,
@@ -1697,6 +1722,14 @@ async function setBlock(block, bypass, compatList) {
               resourceTypes: DNR_RESOURCE_TYPES,
               excludedRequestDomains: headerExemptDomains(),
               excludedInitiatorDomains: [chrome.runtime.id]
+            }
+          }, {
+            id: DNR_PROBE_ALLOW_ID,
+            priority: 100001,
+            action: { type: "allow" },
+            condition: {
+              resourceTypes: DNR_RESOURCE_TYPES,
+              requestDomains: PROBE_DOMAINS
             }
           }]
         });
@@ -3454,6 +3487,9 @@ function __hooks() {
     IRANIAN_DOMAINS,
     DNR_BLOCK_ID,
     DNR_AL_ID,
+    DNR_PROBE_ALLOW_ID,
+    PROBE_DOMAINS,
+    getInstallId,
     PROBE_ALARM,
     VPN_CHECK_ALARM,
     DNR_RESOURCE_TYPES,
