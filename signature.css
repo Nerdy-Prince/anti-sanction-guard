@@ -63,6 +63,27 @@
 .popup-body .sign-name { font-size: 10px; }
 .popup-body .sign-role { font-size: 10px; }
 
+/* --- Nerdy Prince social signature: GitHub + X, next to the maker's mark --- */
+.asg-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: 8px;
+}
+.asg-links a {
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  text-decoration: none;
+  color: var(--muted, var(--gold));
+  padding: 3px 9px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  transition: color 0.18s ease, border-color 0.18s ease;
+}
+.asg-links a:hover { color: var(--gold); border-color: rgba(230, 192, 122, 0.5); }
+.asg-links a:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+
 @media (prefers-contrast: high) {
   .asg-sign { border-color: var(--gold); }
   .sign-role { color: var(--gold-2); }
