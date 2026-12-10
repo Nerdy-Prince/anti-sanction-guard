@@ -3,7 +3,15 @@
 A **Manifest V3 Chrome extension** that runs a **SOCKS5 / SOCKS4 / HTTP / HTTPS** proxy across the whole browser with a **fail-closed kill-switch**, auto-detects the **exit country / city / coordinates**, aligns **timezone, language and geolocation** with the exit node, blocks WebRTC/DNS/Canvas/WebGL/AudioContext leaks, adds **per-install fingerprint noise**, reports an **exit-node quality check** (registered country, registry name, owner), and keeps **Iranian domains always DIRECT**.
 
 > Built by **[@Nerdy-Prince](https://github.com/Nerdy-Prince)** — Nerdy Prince security architecture and visual identity.
-> **Version 3.0.0** · MIT licensed · no telemetry, no remote calls beyond the public probe/geo endpoints listed below.
+> **Version 3.1.0** · MIT licensed · no telemetry, no remote calls beyond the public probe/geo endpoints listed below.
+
+### Highlights of v3.1
+
+- **No more constant disconnects.** A proven tunnel no longer re-arms the kill-switch on the first transient probe miss (it now waits for `failTolerance` like the "down" transition always did), and an identical PAC is no longer re-installed on every ~30 s cycle. Both were sources of the connection dropping and recovering for no reason.
+- **No more blanket blocking.** One stale geo-provider answer of "IR" can no longer seal the browser: a leak now needs an IR *majority* among the responders. `onProxyError` is debounced and counted instead of sealing on the first event.
+- **No more Cloudflare challenge loops.** The OS family is only spoofed when the GPU string moves with it, so the page can never claim "Windows" while exposing a real Linux renderer; the wire `User-Agent` header follows the exact same gate, so the header and `navigator.userAgent` always agree; and the `Accept-Language` header is now derived from the same language list the page advertises.
+- **Coherent WebRTC on first load.** The document-start config now carries the exit IP/WebRTC fields, so a freshly loaded page and a reloaded one behave identically.
+- **Honest UI state.** The options page no longer resets to STANDBY on every settings write, and the popup's seal indicator reads the real block state.
 
 ### Highlights of v3
 

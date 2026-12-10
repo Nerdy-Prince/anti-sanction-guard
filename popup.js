@@ -425,7 +425,9 @@ function render(r) {
   // broken". Reads the same runtime flag the engine writes, not a guess.
   const sealTag = $("killSwitchTag");
   if (sealTag) {
-    const sealed = state === "down";
+    // Prefer the real block flag the engine writes; fall back to the state name
+    // for older runtimes. A sealed browser must always be labelled.
+    const sealed = r.blockArmed === true || (r.blockArmed === undefined && state === "down");
     sealTag.hidden = !sealed;
   }
 

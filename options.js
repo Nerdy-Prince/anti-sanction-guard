@@ -632,8 +632,18 @@
       if (area === "local" && changes.settings) {
         currentCfg = changes.settings.newValue;
         applyConfigToUI(currentCfg);
-        updateVisualState(currentCfg.runtime?.tunnelState || "unknown");
-        updateVPNStatus(currentCfg.runtime);
+        // The runtime (tunnel state / VPN status) is a SEPARATE storage key.
+        // Reading it off `changes.settings` always produced undefined, so the
+        // page reset its indicator to STANDBY on every settings write.
+        if (changes.runtime) {
+          currentRuntime = changes.runtime.newValue || currentRuntime;
+          updateVisualState(currentRuntime?.tunnelState || "unknown");
+          updateVPNStatus(currentRuntime);
+        }
+      } else if (area === "local" && changes.runtime) {
+        currentRuntime = changes.runtime.newValue || null;
+        updateVisualState(currentRuntime?.tunnelState || "unknown");
+        updateVPNStatus(currentRuntime);
       }
     });
   }

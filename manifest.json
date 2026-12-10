@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AntiSanction Guard v3 - Advanced Anti-Sanction Tunnel",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Anti-sanction tunnel with graded protection levels (1-10), full VPN detection, automatic geo-profile adaptation, zero-leak fingerprint spoofing, and a fail-closed kill-switch that can never lock itself out. Aligns every browser fingerprint with the exit country, prevents WebRTC/DNS/Canvas/WebGL/AudioContext leaks, routes Iranian sites DIRECT, and per-install noise so no two machines share one canvas identity. Nerdy Prince security architecture.",
   "author": "Nerdy Prince",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAx6pk1+UfRdCdygA9j5CWjp2MerZVbbIlDCjkqR78g935Eiod/eoW/QnJfLK6oiv9SRXohQEL5HSIzm530trwmcAav8dFtvv+ynNhpLAxF0iCQAhFN+/Rvs2kWLEcP5SgU1yy8uzr8zfC+WkvWeGpyXVwlewvhPdfwIdj8YUOpjfcgA4c5S68DxXCsbW+x8+4Bgdd6kXQqu/c6IX04ftVcxkJ83PfaZFjP+tqnTrL+DEtKZ1DOEm/jhhzwjKHe6WulFl63e186gca0ZgsQmgfwIUZeDd3qwpYkmSDHtyl5uNtShXrR1wAjvYHca4itC3IgRfStlLB82bai7P5HeIO6wIDAQAB",

@@ -624,11 +624,13 @@ const suspiciousGlobals = (s.keys || []).filter((k) => /ASG|spoof|proxy|antisanc
         ccs.join(",") + ") before the new profile landed: " +
         stale.slice(0, 4).map((x) => (x.host || "?") + (x.path || "?") + " -> " + JSON.stringify(x.value)).join(", "));
     }
-    // A trail entry that calls itself a profile language must be checkable
-    // against the profile table. If the table could not be read the claim is
-    // unverified, which is reported rather than assumed true.
+    // A trail entry that calls itself a profile language must lead with the
+    // language of the country it names. The exact q-value string is derived from
+    // the profile's language list (see acceptLanguageHeader), so the invariant
+    // that identifies the country is the primary tag, not the hand-written tail.
+    const primaryTag = (v) => String(v || "").split(",")[0].trim();
     const profileClaims = trail.filter((h) => h && h.source === "profile");
-    const unverifiable = profileClaims.filter((h) => !h.cc || (geoAL && (!geoAL[h.cc] || geoAL[h.cc] !== h.value)));
+    const unverifiable = profileClaims.filter((h) => !h.cc || (geoAL && (!geoAL[h.cc] || primaryTag(geoAL[h.cc]) !== primaryTag(h.value))));
     add("wire.seal-trail-verifiable", "medium", unverifiable.length === 0,
       unverifiable.length
         ? "seal entries claim a profile language that the profile table does not support: " + JSON.stringify(unverifiable.slice(0, 4))

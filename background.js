@@ -856,6 +856,17 @@ function buildAcceptLanguage(primaryLang) {
   return unique.map((v, i) => i === 0 ? v : `${v};q=${(1.0 - i * 0.1).toFixed(1)}`).join(",");
 }
 
+// Serialise a languages ARRAY into an Accept-Language header. The header and
+// navigator.languages are two views of the same fact and MUST agree: a site (or
+// Cloudflare) that reads navigator.languages=["de-DE","de","en-US"] while the
+// wire header says "de-DE,de;q=0.9,en-DE;q=0.8" sees a language the JS claims
+// to accept that the header omits - a one-line spoofing tell. Deriving both
+// from one array makes that contradiction impossible.
+function acceptLanguageHeader(languages) {
+  const list = Array.isArray(languages) && languages.length ? languages : ["en-US"];
+  return list.map((v, i) => i === 0 ? v : `${v};q=${(1.0 - i * 0.1).toFixed(1)}`).join(",");
+}
+
 function effectiveProfile(settings, measuredExit) {
   const sp = settings.spoof || {};
   const adv = settings.advanced || {};
@@ -887,7 +898,10 @@ function effectiveProfile(settings, measuredExit) {
       timezone: measuredTz || geo.timezone,
       language: geo.locale,
       languages: buildLanguages(geo.locale),
-      acceptLanguage: geo.acceptLanguage,
+      // One source for both the JS list and the wire header (see
+      // acceptLanguageHeader): a header that omits a language navigator.languages
+      // advertises is a direct contradiction a bot check can read.
+      acceptLanguage: acceptLanguageHeader(buildLanguages(geo.locale)),
       geolocation: geoMode,
       geoLat: geoMode === "proxy" ? spotLat : null,
       geoLng: geoMode === "proxy" ? spotLng : null,
@@ -926,7 +940,7 @@ function effectiveProfile(settings, measuredExit) {
     timezone: validTz(tz) ? tz : "UTC",
     language: validLang(lang) ? lang : "en-US",
     languages: buildLanguages(validLang(lang) ? lang : "en-US"),
-    acceptLanguage: buildAcceptLanguage(validLang(lang) ? lang : "en-US"),
+    acceptLanguage: acceptLanguageHeader(buildLanguages(validLang(lang) ? lang : "en-US")),
     geolocation: geoMode,
     geoLat: null, geoLng: null,
     geoMode,
@@ -1469,11 +1483,13 @@ async function probeExitEndpoints(timeoutMs = EXIT_PROBE_TIMEOUT_MS) {
   const results = (await Promise.all(EXIT_ENDPOINTS.map((ep) => fetchExitEndpoint(ep, timeoutMs)))).filter(Boolean);
   const withCountry = results.filter((r) => r.countryCode);
   const iran = withCountry.filter((r) => r.countryCode === "IR");
-  // A single "IR" answer used to win outright, so one provider that geolocated
-  // the exit wrongly (or a stale cache at that provider) could seal the whole
-  // browser. It is a leak when Iran is the only country anyone reports, or when
-  // at least two providers agree - not when two of three say the exit is abroad.
-  if (iran.length && (iran.length >= 2 || withCountry.length === iran.length)) {
+  // A single "IR" answer must not win: one provider that geolocated the exit
+  // wrongly (or served a stale cache) could seal the whole browser. The leak is
+  // only trusted when Iran is a STRICT MAJORITY of at least two respondents
+  // (e.g. 3/3 or 2/3). A lone IR answer falls through, so a healthy tunnel is
+  // never blocked by one bad geo answer, while a real leak (every respondent
+  // says Iran) still seals.
+  if (iran.length >= 2 && iran.length * 2 > withCountry.length) {
     return { ...iran[0], leak: true, measuredAt: Date.now() };
   }
   let best = null;
@@ -1585,7 +1601,7 @@ function proxyConfigValid(p) {
 // response". That finds HTTP/mixed inbounds (Clash mixed port, v2rayN's HTTP
 // inbound, Privoxy) but not a SOCKS-only listener, and an open port is never
 // proof of a proxy - the UI must present the result as a guess, not a verdict.
-const LOCAL_PROXY_PORTS = [1080, 1081, 10808, 10809, 7890, 7891, 2080, 2081, 8889, 8118, 9050];
+const LOCAL_PROXY_PORTS = [1080, 1081, 10808, 10809, 10810, 10820, 7890, 7891, 2080, 2081, 8889, 8118, 9050];
 async function probeLocalProxyPorts() {
   const found = [];
   await Promise.all(LOCAL_PROXY_PORTS.map(async (port) => {
@@ -1878,6 +1894,14 @@ async function setBlock(block, bypass, compatList) {
   // the proxy and the block are applied, which is the worst possible moment to
   // stop. A failure is logged and re-thrown only to the caller's catch, which
   // retries once with the minimal exemption set.
+  //
+  // Idempotence: applyAll calls setBlock several times per run and the probe
+  // alarm calls applyAll every ~30 s, so the SAME block state was being written
+  // to DNR repeatedly - each write is a rule update that re-evaluates in-flight
+  // requests, which reads as constant reconfiguration. If the desired state
+  // already holds, there is nothing to change.
+  const want = !!block;
+  if (appliedBlock !== null && appliedBlock === want) return true;
   try {
     if (block) {
       // Compat sites are only spared by the kill-switch when the user opted in.
@@ -1920,6 +1944,7 @@ async function setBlock(block, bypass, compatList) {
         removeRuleIds: [DNR_BLOCK_ID, DNR_PROBE_ALLOW_ID]
       });
     }
+    appliedBlock = want;
     return true;
   } catch (e) {
     console.error("[ASG] Kill-switch rule rejected:", e);
@@ -1948,6 +1973,7 @@ async function setBlock(block, bypass, compatList) {
             }
           }]
         });
+        appliedBlock = want;
         return true;
       } catch (e2) {
         console.error("[ASG] Kill-switch fallback also rejected:", e2);
@@ -2243,10 +2269,19 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
         // complete real-IP leak while the popup still says "protected". With
         // this flag the fallback is refused and proxy.onProxyError fires, which
         // sealNow() turns into an immediate kill-switch block.
-        await chrome.proxy.settings.set({
-          value: { mode: "pac_script", pacScript: { data: pac, mandatory: true } },
-          scope: "regular"
-        });
+        //
+        // Re-install only when the PAC or the mode actually changed. This runs
+        // every probe cycle (~30 s); rewriting an identical PAC reconfigures the
+        // proxy while requests are in flight, which looks like the connection
+        // dropping and recovering for no reason.
+        if (appliedProxyMode !== "pac_script" || appliedPacData !== pac) {
+          await chrome.proxy.settings.set({
+            value: { mode: "pac_script", pacScript: { data: pac, mandatory: true } },
+            scope: "regular"
+          });
+          appliedProxyMode = "pac_script";
+          appliedPacData = pac;
+        }
         proxyApplied = true;
       } catch (e) {
         console.error("[ASG] Proxy set failed:", e);
@@ -2262,7 +2297,11 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
       // IP while the UI still says protected. "system" means "whatever the OS
       // says", so a TUN route and an OS proxy both keep working.
       try {
-        await chrome.proxy.settings.set({ value: { mode: "system" }, scope: "regular" });
+        if (appliedProxyMode !== "system") {
+          await chrome.proxy.settings.set({ value: { mode: "system" }, scope: "regular" });
+          appliedProxyMode = "system";
+          appliedPacData = null;
+        }
         proxyApplied = true;
       } catch (e) {
         console.error("[ASG] Proxy system mode failed:", e);
@@ -2273,7 +2312,11 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
     try {
       // Disabled or paused: hand control back to the OS instead of pinning the
       // browser to DIRECT and breaking a system proxy the user relies on.
-      await chrome.proxy.settings.set({ value: { mode: "system" }, scope: "regular" });
+      if (appliedProxyMode !== "system") {
+        await chrome.proxy.settings.set({ value: { mode: "system" }, scope: "regular" });
+        appliedProxyMode = "system";
+        appliedPacData = null;
+      }
       proxyApplied = true;
     } catch (e) {
       console.error("[ASG] Proxy system mode failed:", e);
@@ -2390,6 +2433,11 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
       audioNoise: profile.audioNoise
     },
     checks,
+    // The DNR block state actually installed (see setBlock). The popup's seal
+    // tag reads this instead of guessing from tunnelState, so a sealed browser
+    // is always labelled and a transient failure that kept the tunnel "up" does
+    // not hide a block that is really armed.
+    blockArmed: appliedBlock === true,
     // Persist the full measurement (with the exit's own city/timezone), not just
     // the country: the popup's status path rebuilds the site config from here,
     // and a country alone would fall back to the capital's zone and contradict
@@ -2600,6 +2648,12 @@ async function probeCycle() {
   // Arm the block when a proxy or a live system tunnel is actually carrying the
   // traffic; with neither, there is nothing to seal (and nothing to leak).
   const hasRoute = rt.vpnAdapterActive || proxyConfigValid(proxy);
+  // Was the tunnel PROVEN up before this cycle? With mandatory:true a dead
+  // proxy fails closed by itself (requests error, they never fall back to
+  // DIRECT), so arming the DNR block on the first transient probe miss adds no
+  // protection but turns a one-off blip into "the whole browser is blocked".
+  // On a proven tunnel we therefore let failTolerance decide before sealing.
+  const wasUp = rt.tunnelState === "up";
 
   // The probes below are the first requests of the cycle, and they leave the
   // machine before any new profile exists. Without this the measurement itself
@@ -2621,7 +2675,12 @@ async function probeCycle() {
         return;
       }
       if (exitInfo && exitInfo.countryCode === "IR" && exitInfo.ip) {
-        // Not-tunneled: the proxy answers but traffic still leaves from Iran
+        // Not-tunneled: the proxy answers but traffic still leaves from Iran.
+        // This is a real leak signal (see probeExitEndpoints: it now needs
+        // provider consensus before it is reported), so the block is armed at
+        // once regardless of tolerance. On a previously-proven tunnel the
+        // status stays "up" for the grace window instead of flapping to down;
+        // the block itself is what protects.
         console.warn("[ASG] Not-tunneled detected - exit is Iran");
         rt.failCount = (rt.failCount || 0) + 1;
         rt.lastProbeError = "not-tunneled";
@@ -2629,14 +2688,10 @@ async function probeCycle() {
         rt.realIp = exitInfo.ip || rt.realIp;
         if (rt.failCount >= failTolerance && killSwitch && hasRoute) {
           rt.tunnelState = "down";
-          await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
         } else {
-          rt.tunnelState = "warmup";
-          // Fail-closed through warm-up as well: the route exists but is not
-          // proven yet, so without the block a request in this window would
-          // still leave DIRECT with the real IP.
-          if (killSwitch && hasRoute) await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+          rt.tunnelState = wasUp ? "up" : "warmup";
         }
+        if (killSwitch && hasRoute) await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
         await setRuntime(rt);
         scheduleProbe(settings);
         return;
@@ -2649,8 +2704,8 @@ async function probeCycle() {
         rt.tunnelState = "down";
         await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
       } else {
-        rt.tunnelState = "warmup";
-        if (killSwitch && hasRoute) await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+        rt.tunnelState = wasUp ? "up" : "warmup";
+        if (!wasUp && killSwitch && hasRoute) await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
       }
       await setRuntime(rt);
       scheduleProbe(settings);
@@ -2699,14 +2754,10 @@ async function probeCycle() {
         rt.realIp = exitInfo.ip || rt.realIp;
         if (rt.failCount >= failTolerance && killSwitch && hasRoute) {
           rt.tunnelState = "down";
-          await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
         } else {
-          rt.tunnelState = "warmup";
-          // Fail-closed through warm-up as well: the route exists but is not
-          // proven yet, so without the block a request in this window would
-          // still leave DIRECT with the real IP.
-          if (killSwitch && hasRoute) await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+          rt.tunnelState = wasUp ? "up" : "warmup";
         }
+        if (killSwitch && hasRoute) await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
         await setRuntime(rt);
         scheduleProbe(settings);
         return;
@@ -2730,9 +2781,9 @@ async function probeCycle() {
       });
     }
   } else {
-    rt.tunnelState = "warmup";
-    // Same fail-closed requirement on the generic failure path.
-    if (killSwitch && hasRoute) await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+    rt.tunnelState = wasUp ? "up" : "warmup";
+    // Same proven-tunnel grace as the other failure paths (see wasUp).
+    if (!wasUp && killSwitch && hasRoute) await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
     await setRuntime(rt);
   }
 
@@ -2937,14 +2988,24 @@ async function applyUserAgentHeader(profile, enabled = true) {
     const wantWindows = /Win32|Win64|Windows/i.test(String(profile && profile.platform));
     const isWindows = /Windows NT/i.test(realUA);
     const platformMatches = wantWindows === isWindows;
+    // The page world only rewrites the UA family when the GPU string moves with
+    // it (see spoof.js), because a Windows UA beside the host's real Linux GPU
+    // is the classic bot tell. The header rule must follow exactly the same
+    // gate: if navigator.userAgent stays native on the wire too, the two views
+    // agree. Without this the header said "Windows" while the page still said
+    // "Linux" - a fresh contradiction on the very request a site inspects.
+    const gpuSpoofed = !!(profile && profile.webglSpoof && profile.webglVendor && profile.webglRenderer);
+    const mayRewriteFamily = gpuSpoofed;
 
-    if (platformMatches || !realMajor || !enabled) {
+    if (!mayRewriteFamily || platformMatches || !realMajor || !enabled) {
       await chrome.declarativeNetRequest.updateDynamicRules({ addRules: [], removeRuleIds: [DNR_UA_ID] });
       return;
     }
+    // Rewrite only the platform tokens of the real UA; the real Chrome version
+    // stays, so the header and userAgentData.uaFullVersion cannot drift apart.
     const ua = wantWindows
-      ? "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + realMajor + ".0.0.0 Safari/537.36"
-      : "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + realMajor + ".0.0.0 Safari/537.36";
+      ? realUA.replace(/\([^)]*\)/, "(Windows NT 10.0; Win64; x64)")
+      : realUA.replace(/\([^)]*\)/, "(Macintosh; Intel Mac OS X 10_15_7)");
     const allExcludedDomains = headerExemptDomains();
     await chrome.declarativeNetRequest.updateDynamicRules({
       addRules: [{
@@ -3100,6 +3161,10 @@ function computeSiteCfg(host, settings, runtime) {
     geoLat: profile.geoLat,
     geoLng: profile.geoLng,
     webrtcMask: profile.webrtcMask,
+    // Coherent across both delivery paths (document-start config and the later
+    // broadcast): the SDP is either rewritten to the exit address (true) or
+    // stripped (false). Defaults to the settings switch.
+    webrtcSpoofExit: s.webrtc?.spoofExit !== false,
     canvasNoise: profile.canvasNoise,
     webglSpoof: profile.webglSpoof,
     webglVendor: profile.webglVendor,
@@ -3430,6 +3495,18 @@ const PROXY_ERROR_CODES = [
   "net::ERR_PROXY_AUTH_UNSUPPORTED"
 ];
 let lastProxyFailureAt = 0;
+// Tracks the block state actually installed, so applyAll and the probe alarm do
+// not rewrite the same DNR rule on every run (see setBlock). Reset to null on
+// worker restart, which is safe: the next setBlock re-asserts the rule once.
+let appliedBlock = null;
+// The PAC text last handed to Chrome. Re-installing an identical PAC every
+// cycle reconfigures the proxy while requests are in flight, which is a real
+// source of visible flapping; an unchanged PAC is a no-op.
+let appliedPacData = null;
+let appliedProxyMode = null;
+// Debounce for proxy-config errors (see sealNow): one profile-wide event must
+// not seal the browser on its own.
+let lastSealAt = 0;
 
 async function noteProxyFailure() {
   const now = Date.now();
@@ -3489,10 +3566,24 @@ async function sealNow(reason) {
     await setBlock(false, settings.bypass, compatSitesFor(settings.spoof));
     return;
   }
+  // onProxyError can fire for a profile-wide reason that has nothing to do with
+  // our PAC (another extension, the OS). Count it like a probe failure instead
+  // of sealing on the very first event, so a one-off does not drop the whole
+  // browser. The mandatory PAC still fails closed on its own in the meantime.
+  const now = Date.now();
+  if (now - lastSealAt < 3000) return;
+  lastSealAt = now;
+  const adv = settings.advanced || {};
   const rt = await getRuntime();
-  rt.tunnelState = "down";
+  // A never-proven route (no proxy configured) has nothing to seal.
+  if (!(rt.vpnAdapterActive || proxyConfigValid(settings.proxy))) return;
+  const failTolerance = adv.strictMode === true ? 1 : (settings.tunnel?.failTolerance || 2);
+  rt.failCount = (rt.failCount || 0) + 1;
   rt.lastProbeError = reason;
-  await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+  if (rt.failCount >= failTolerance) {
+    rt.tunnelState = "down";
+    await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+  }
   await setRuntime(rt);
 }
 
@@ -3604,6 +3695,16 @@ async function injectContentScript(tabId, frameId = 0, frameUrl = null) {
       // salt as the later broadcast, or the first load and every reload would
       // perturb the canvas/audio differently on the same site.
       installId: await getInstallId(),
+      // Exit facts + WebRTC exit spoofing have to reach the document-start
+      // config too, not only the later broadcast. Without them spoof.js strips
+      // the SDP candidates instead of replacing them with the exit address, and
+      // redactGetStats() bails - so the first load and the later reload of the
+      // same site behaved differently. Adding them makes the two paths agree.
+      webrtcSpoofExit: siteCfg.webrtcSpoofExit,
+      tunnelMode: settings.tunnel?.mode || "system",
+      exitIp: measured?.ip || null,
+      exitCountry: measured?.countryCode || rt.exitCountry || null,
+      exitIpFamily: measured?.ipFamily || "IPv4",
       disabled: siteCfg.disabled
     };
 
@@ -3737,11 +3838,13 @@ function __hooks() {
     effectiveProfile,
     getGeoProfile,
     buildAcceptLanguage,
+    acceptLanguageHeader,
     buildLanguages,
     getSettings,
     getRuntime,
     applyAll,
     probeCycle,
+    probeExitEndpoints,
     buildChecks,
     setBlock,
     applyAcceptLanguage,

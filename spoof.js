@@ -1250,12 +1250,29 @@
       const wantWindows = /Win32|Win64|Windows/i.test(String(CFG.platform));
       const isWindows = /Windows NT/i.test(String(realUA));
       const platformMatches = wantWindows === isWindows;
-      const uaRewritten = !platformMatches && !!realMajor;
+      // The single most damaging tell this file could emit: claiming a Windows
+      // UA + navigator.platform while the page still reads the HOST's real GPU
+      // string. On a Linux host with WebGL spoofing off (the default at level
+      // 5), the old code rewrote the UA to "Windows NT 10.0" AND left the real
+      // "Mesa/Intel/llvmpipe" renderer exposed - exactly the OS/GPU contradiction
+      // a Cloudflare bot check looks for. The OS family and the GPU string must
+      // always name the SAME machine: only rewrite the platform family when the
+      // GPU is spoofed to the profile too. When WebGL spoofing is off we leave
+      // UA/platform native, so they match the native renderer and there is no
+      // contradiction (a Linux OS family is not itself a sanction signal).
+      const gpuSpoofed = !!(CFG.webglSpoof && CFG.webglVendor && CFG.webglRenderer);
+      const mayRewriteFamily = gpuSpoofed;
+      const uaRewritten = mayRewriteFamily && !platformMatches && !!realMajor;
 
-      if (!platformMatches && realMajor) {
+      if (uaRewritten) {
+        // Rewrite ONLY the platform tokens of the real UA string, keeping the
+        // genuine Chrome version. Synthesising "Chrome/<major>.0.0.0" made the
+        // UA disagree with userAgentData.getHighEntropyValues().uaFullVersion
+        // (e.g. UA said 128.0.0.0 while the Client Hint said 128.0.6533.72) -
+        // a drift no real Chrome produces.
         const ua = wantWindows
-          ? "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + realMajor + ".0.0.0 Safari/537.36"
-          : "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + realMajor + ".0.0.0 Safari/537.36";
+          ? realUA.replace(/\([^)]*\)/, "(Windows NT 10.0; Win64; x64)")
+          : realUA.replace(/\([^)]*\)/, "(Macintosh; Intel Mac OS X 10_15_7)");
         const appVer = ua.replace(/^Mozilla\//, "");
         defGetter(N, "userAgent", () => ua);
         defGetter(N, "appVersion", () => appVer);
@@ -1289,14 +1306,14 @@
         }
       }
 
-      // Machine facts that a site can plausibly read on any platform.
+      // Machine facts that a site can plausibly read on any platform. These do
+      // not reveal the OS family, so they may be set regardless of the GPU gate.
       defGetter(N, "hardwareConcurrency", () => CFG.hardwareConcurrency);
       defGetter(N, "deviceMemory", () => CFG.deviceMemory);
-      // Set platform whenever the UA now agrees with the profile: either it
-      // already did, or it was rewritten just above. The old condition
-      // (platformMatches || wantWindows) skipped the "real Windows -> Mac
-      // profile" case, leaving UA=Macintosh beside navigator.platform=Win32.
-      if (platformMatches || uaRewritten) defGetter(N, "platform", () => CFG.platform);
+      // Set platform only when the UA family was actually rewritten (or already
+      // matched) AND the GPU agrees. Setting it while the real UA/GPU stay
+      // native would be the very contradiction this block now refuses.
+      if (uaRewritten || (mayRewriteFamily && platformMatches)) defGetter(N, "platform", () => CFG.platform);
     }
 
     // --- 12. BATTERY API ---

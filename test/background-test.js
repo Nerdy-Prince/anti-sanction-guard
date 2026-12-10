@@ -406,6 +406,60 @@ async function main() {
   fetchMode = "up";
   await hooks.probeCycle();
 
+  // ---- 6b. a proven tunnel survives a single transient probe miss ----
+  // Regression: the warm-up branch used to re-arm the block on the FIRST failed
+  // probe even when the tunnel had been proven up, so a 4 s timeout on a slow
+  // link sealed the browser for a whole interval - the "it keeps disconnecting
+  // for no reason" report.
+  console.log("transient probe miss on a proven tunnel");
+  rt = await hooks.getRuntime();
+  ok(rt.tunnelState === "up", "tunnel is up before the transient miss");
+  fetchMode = "down";
+  await hooks.probeCycle();               // exactly one failed cycle
+  rt = await hooks.getRuntime();
+  ok(rt.failCount === 1, "one failure counted");
+  ok(rt.tunnelState === "up", "a single miss keeps the last-good state (no flap)");
+  ok(!env.dynamicRules.some((r) => r.id === hooks.DNR_BLOCK_ID),
+    "a single miss does NOT arm the kill-switch on a proven tunnel");
+  await hooks.probeCycle();               // second failure reaches tolerance
+  rt = await hooks.getRuntime();
+  ok(rt.tunnelState === "down", "repeated failures still seal after tolerance");
+  fetchMode = "up";
+  await hooks.probeCycle();
+  rt = await hooks.getRuntime();
+  ok(rt.tunnelState === "up", "tunnel recovers");
+
+  // ---- 6c. one rogue geo answer must not seal a healthy exit ----
+  // Regression: a single provider reporting IR sealed the browser. A real leak
+  // needs an IR majority among the respondents.
+  console.log("IR provider consensus");
+  {
+    const realFetch = ctx.fetch;
+    // Two foreign providers + one stale IR answer: NOT a leak.
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u.indexOf("ipapi.co") !== -1) {
+        return jsonResp({ ip: "203.0.113.9", country_code: "IR", country: "Iran" });
+      }
+      if (u.indexOf("ipwho.is") !== -1) {
+        return jsonResp({ success: true, ip: "203.0.113.9", country_code: "RU", country: "Russia" });
+      }
+      if (u.indexOf("ipinfo.io") !== -1) {
+        return jsonResp({ ip: "203.0.113.9", country: "RU" });
+      }
+      return null;
+    };
+    const oneIr = await hooks.probeExitEndpoints();
+    ok(oneIr && oneIr.countryCode === "RU" && !oneIr.leak,
+      "one stale IR answer among foreign reporters is not a leak");
+    // Every provider says IR: a real leak.
+    ctx.fetch = async () => jsonResp({ ip: "198.51.100.1", country_code: "IR", country: "Iran" });
+    const allIr = await hooks.probeExitEndpoints();
+    ok(allIr && allIr.countryCode === "IR" && allIr.leak === true,
+      "a unanimous IR answer is reported as a leak");
+    ctx.fetch = realFetch;
+  }
+
   // ---- 7. disabled -> system mode, no block, policy cleared ----
   s = await hooks.getSettings();
   s.enabled = false;
@@ -902,6 +956,15 @@ async function main() {
     ok(Array.isArray(prof.languages) && prof.languages.length === new Set(prof.languages).size,
       "US-exit profile languages have no duplicate");
   }
+
+  // The wire header must be derived from the same languages array the page
+  // advertises, or a language navigator.languages lists is missing from it - a
+  // tell a bot check can read.
+  const langs = hooks.buildLanguages("de-DE");
+  const hdr = hooks.acceptLanguageHeader(langs);
+  ok(langs.every((l) => hdr.split(",").some((p) => p.trim().split(";")[0] === l)),
+    "the Accept-Language header carries every entry navigator.languages advertises");
+  ok(hdr.indexOf("de-DE") === 0, "the header leads with the primary language");
 
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");
   if (failures) process.exit(1);

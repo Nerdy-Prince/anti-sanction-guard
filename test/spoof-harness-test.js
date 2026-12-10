@@ -622,15 +622,30 @@ async function main() {
       "patched onicecandidate accessor looks native");
   }
 
-  // ---- 7c. platform family change keeps UA and navigator.platform in step ----
+  // ---- 7c. platform family change keeps UA, navigator.platform AND the GPU in step ----
   console.log("platform consistency");
   {
+    // The family is only rewritten when the GPU string moves with it - otherwise
+    // a Windows UA would sit beside the host's real (Linux) renderer, the exact
+    // OS/GPU contradiction a Cloudflare bot check reads.
     const wp = makeWorld();
     wp.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, {
-      platformSpoof: true, platform: "MacIntel"
+      platformSpoof: true, platform: "MacIntel",
+      webglSpoof: true, webglVendor: "Google Inc. (NVIDIA)",
+      webglRenderer: "ANGLE (NVIDIA, NVIDIA GeForce GTX 1060 Direct3D11 vs_5_0 ps_5_0, D3D11)"
     }));
-    ok(/Macintosh/.test(wp.navigator.userAgent), "UA rewritten toward the profile family");
+    ok(/Macintosh/.test(wp.navigator.userAgent), "UA rewritten toward the profile family (GPU spoofed)");
     ok(wp.navigator.platform === "MacIntel", "navigator.platform matches the rewritten UA");
+  }
+
+  // ---- 7d. WITHOUT GPU spoofing the OS family must stay native (no contradiction) ----
+  {
+    const wn = makeWorld();
+    wn.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, {
+      platformSpoof: true, platform: "MacIntel", webglSpoof: false
+    }));
+    ok(!/Macintosh/.test(wn.navigator.userAgent) && wn.navigator.platform !== "MacIntel",
+      "platform family is NOT rewritten while the real GPU string is exposed (no OS/GPU mismatch)");
   }
 
   // ---- 6b. Intl constructors must stay REAL (the X/Twitter crash) ----
