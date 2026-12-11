@@ -3,7 +3,15 @@
 A **Manifest V3 Chrome extension** that runs a **SOCKS5 / SOCKS4 / HTTP / HTTPS** proxy across the whole browser with a **fail-closed kill-switch**, auto-detects the **exit country / city / coordinates**, aligns **timezone, language and geolocation** with the exit node, blocks WebRTC/DNS/Canvas/WebGL/AudioContext leaks, adds **per-install fingerprint noise**, reports an **exit-node quality check** (registered country, registry name, owner), and keeps **Iranian domains always DIRECT**.
 
 > Built by **[@Nerdy-Prince](https://github.com/Nerdy-Prince)** — Nerdy Prince security architecture and visual identity.
-> **Version 3.1.0** · MIT licensed · no telemetry, no remote calls beyond the public probe/geo endpoints listed below.
+> **Version 3.2.0** · MIT licensed · no telemetry, no remote calls beyond the public probe/geo endpoints listed below.
+
+### Highlights of v3.2
+
+- **The flapping is gone at the root.** Every `applyAll` run used to *arm* the kill-switch block near the top and then *disarm* it further down when the tunnel was healthy — two DNR writes per ~30 s cycle with several awaited proxy/WebRTC/header reconfigurations in between. That window was a real sub-second blanket block on a healthy tunnel. The final block state is now computed once and written once.
+- **One Accept-Language per exit.** The early seal read a static per-country string while the measured profile derived its own from the language list, so the same German exit alternated between two headers (`…en-DE;q=0.8,en;q=0.7` vs `…en-US;q=0.8`) and advertised a language `navigator.languages` never listed. Both paths now derive from the same source.
+- **Realistic `navigator.languages`.** A non-English profile now ends with the base `en` (`["de-DE","de","en-US","en"]`), exactly as a real de-DE Chrome reports; the wire header follows.
+- **System-VPN detection works on Linux/Windows.** `chrome.system.network` is ChromeOS-only, so the adapter scan could never see a TUN (arman-vpn, WireGuard, Clash…) and the feature was silently dead. A live probe that measures a foreign exit in `system` mode is now reported honestly as `exit-ip`, so the popup banner and the VPN check reflect reality.
+- **No PAC rewrite on every service-worker wake.** The MV3 worker is evicted every ~30 s; the applied-PAC shadow is now persisted so an unchanged PAC is not re-installed on each wake.
 
 ### Highlights of v3.1
 

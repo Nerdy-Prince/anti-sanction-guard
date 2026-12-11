@@ -797,9 +797,31 @@ function FindProxyForURL(url, host) {
 // GEO PROFILE RESOLUTION
 // ================================================================
 
+// The wire Accept-Language a country's profile must emit. It is ALWAYS derived
+// from the same language list the page advertises (buildLanguages(locale) ->
+// acceptLanguageHeader), so the header and navigator.languages can never
+// disagree. The hand-written `acceptLanguage` strings stored in GEO_PROFILES
+// carried tails (e.g. DE "…en-DE;q=0.8,en;q=0.7") that buildLanguages never
+// puts in navigator.languages ("de-DE","de","en-US") - a language the JS list
+// omits is exactly the contradiction a bot check reads, and it made the early
+// seal (which read the static string) alternate with the measured profile
+// (which derived its own), so the SAME German exit emitted two different
+// headers on successive requests. geoAcceptLanguage() is the single source.
+function geoAcceptLanguage(cc) {
+  const key = String(cc || "").toUpperCase();
+  const geo = GEO_PROFILES[key];
+  const locale = (geo && geo.locale) || LANG_BY_COUNTRY[key] || "en-US";
+  return acceptLanguageHeader(buildLanguages(locale));
+}
+
 function getGeoProfile(countryCode) {
   const cc = (countryCode || "").toUpperCase();
-  if (GEO_PROFILES[cc]) return { ...GEO_PROFILES[cc] };
+  if (GEO_PROFILES[cc]) {
+    // Derive acceptLanguage from the locale so every consumer of a geo profile
+    // (effectiveProfile, preProfileSeal, the options preview) emits one value.
+    const base = GEO_PROFILES[cc];
+    return { ...base, acceptLanguage: acceptLanguageHeader(buildLanguages(base.locale)) };
+  }
 
   // Fallback: build minimal profile from legacy maps
   const tz = TZ_BY_COUNTRY[cc] || "UTC";
@@ -807,7 +829,7 @@ function getGeoProfile(countryCode) {
   return {
     timezone: tz,
     locale: lang,
-    acceptLanguage: buildAcceptLanguage(lang),
+    acceptLanguage: acceptLanguageHeader(buildLanguages(lang)),
     coordinates: { lat: 0, lng: 0 },
     city: "Unknown",
     country: cc,
@@ -837,6 +859,12 @@ function buildLanguages(primaryLang) {
   const out = [prim];
   if (base && base !== prim && !out.includes(base)) out.push(base);
   if (!out.includes("en-US")) out.push("en-US");
+  // Real Chrome on a non-English system ends the list with the base "en"
+  // (a de-DE Chrome reports ["de-DE","de","en-US","en"] and sends ",en;q=0.7").
+  // Stopping at en-US made the fabricated list miss the universal trailing
+  // "en" - a realism tell present on every non-English exit. The wire header is
+  // derived from this same array (acceptLanguageHeader), so both move together.
+  if (!out.includes("en")) out.push("en");
   return [...new Set(out)];
 }
 
@@ -2021,7 +2049,11 @@ function preProfileSeal(settings, rt) {
   if (sp && sp.measured === true && sp.acceptLanguage) {
     return { value: sp.acceptLanguage, source: "profile", cc };
   }
-  if (geo && geo.acceptLanguage) return { value: geo.acceptLanguage, source: "profile", cc };
+  // Derive the country header the SAME way the measured profile does
+  // (geoAcceptLanguage), so the early seal and the post-measurement header are
+  // byte-identical. Reading the static GEO_PROFILES.acceptLanguage here was what
+  // made one exit alternate between two different Accept-Language strings.
+  if (geo && geo.locale) return { value: geoAcceptLanguage(cc), source: "profile", cc };
   return { value: "en-US,en;q=0.9", source: "bootstrap", cc: null };
 }
 
@@ -2064,6 +2096,9 @@ function applyAll(settings, trigger = "init", probeMeasuredExit = null, rtPatch 
 }
 
 async function applyAllInner(settings, trigger = "init", probeMeasuredExit = null, rtPatch = null) {
+  // Make sure the PAC/proxy-mode shadow has been hydrated from session storage
+  // before the first proxy decision of this worker wake (see appliedStateReady).
+  try { await appliedStateReady; } catch (e) {}
   // If settings not passed (test harness), fetch from storage
   if (!settings) {
     settings = await getSettings();
@@ -2126,6 +2161,21 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
     vpnInterface = rt.vpnInterface || null;
     vpnMethod = rt.vpnMethod || null;
     vpnExitCountry = rt.vpnExitCountry || reusedExit.countryCode || null;
+    // Linux fix: `chrome.system.network.getNetworkInterfaces` is a ChromeOS-only
+    // API, so on Linux/Windows the interface scan can NEVER see the TUN adapter
+    // and vpnDetected stays false forever. But a live probe that just measured a
+    // FOREIGN exit while the machine's real egress is Iranian is itself proof a
+    // system tunnel is carrying the traffic - the same fact the "exit-ip" method
+    // exists to name. Record it here (idempotently) so the popup's banner and the
+    // VPN check reflect reality. This does NOT set vpnAdapterActive: whether the
+    // system tunnel or the extension's own proxy is the route stays decided by
+    // the effectiveProxy branch, so no routing changes and no fail-open is risked.
+    if (!vpnDetected && enabled && tunnelMode === "system" &&
+        reusedExit && reusedExit.countryCode && reusedExit.countryCode !== "IR") {
+      vpnDetected = true;
+      vpnMethod = "exit-ip";
+      vpnExitCountry = reusedExit.countryCode;
+    }
   } else if (enabled && vpnAutoAdapt && tunnelMode === "system") {
     // System VPN mode: detect and use system VPN interface
     // A live tunnel outranks the configured proxy. Only the triggers that
@@ -2193,13 +2243,16 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
     exitMeasuredNow = !cached;
     if (exitInfo && exitInfo.countryCode && exitInfo.countryCode !== "IR") {
       measuredExit = { ...exitInfo, source: proxyConfigValid(proxy) ? "proxy-probe" : "direct-probe" };
-      if (!proxyConfigValid(proxy) && tunnelMode === "system") {
-        // Foreign exit with no proxy configured: a system tunnel is carrying
-        // the traffic even though no VPN interface was visible.
+      if (tunnelMode === "system") {
+        // A foreign exit measured in system mode means a system tunnel is on the
+        // route. Mark it detected with the honest "exit-ip" method. Only claim the
+        // adapter is ACTIVE (which drops the extension's own PAC) when no proxy is
+        // configured: if one is, the exit could be coming from that proxy, and
+        // removing the PAC would drop the browser to DIRECT with the real IP.
         vpnDetected = true;
-        vpnAdapterActive = true;
         vpnMethod = "exit-ip";
         vpnExitCountry = exitInfo.countryCode;
+        if (!proxyConfigValid(proxy)) vpnAdapterActive = true;
       }
     } else if (exitInfo && exitInfo.countryCode === "IR") {
       realIp = exitInfo.ip || realIp;
@@ -2234,16 +2287,23 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
     tunnelState = "cfg";
   }
 
-  // FAIL-CLOSED: Install kill-switch block BEFORE proxy/probes when proxy is configured
-  // This ensures no traffic leaks during warmup. A detected-but-unverified VPN
-  // adapter counts as a route too: if it is really carrying traffic we must
-  // seal it, and if it is a dead adapter the user can pause the tunnel.
+  // FAIL-CLOSED kill-switch, decided ONCE. The old code armed the block here
+  // unconditionally and then disarmed it further down whenever the tunnel was
+  // "up": two declarativeNetRequest writes per applyAll run (every ~30 s). The
+  // idempotence guard cannot suppress either write because each one *changes*
+  // the state, and between the arm and the disarm sit several awaited
+  // reconfigurations (proxy, WebRTC, geolocation, header rules). That window is
+  // a real ~sub-second blanket block of every non-exempt request on a healthy
+  // tunnel - exactly the "it keeps dropping and blocking for no reason"
+  // signature. The final desired state depends only on tunnelState (already
+  // computed above) and hasProxyOrVPN, so compute it here and write it once.
+  // It is still written BEFORE the proxy/probes, preserving the fail-closed
+  // ordering. A PAC failure path below re-arms explicitly if it flips us to
+  // "cfg" (see the !proxyApplied guard).
   const hasProxyOrVPN = vpnAdapterActive || vpnDetected || proxyConfigValid(proxy);
-  if (killSwitch && enabled && hasProxyOrVPN) {
-    await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
-  } else {
-    await setBlock(false, settings.bypass, compatSitesFor(settings.spoof));
-  }
+  const blockDesired = killSwitch && enabled && hasProxyOrVPN &&
+    (tunnelState === "warmup" || tunnelState === "down" || tunnelState === "cfg");
+  await setBlock(blockDesired, settings.bypass, compatSitesFor(settings.spoof));
 
   let proxyApplied = false;
   if (enabled && hasProxyOrVPN) {
@@ -2281,6 +2341,7 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
           });
           appliedProxyMode = "pac_script";
           appliedPacData = pac;
+          persistAppliedProxy();
         }
         proxyApplied = true;
       } catch (e) {
@@ -2301,6 +2362,7 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
           await chrome.proxy.settings.set({ value: { mode: "system" }, scope: "regular" });
           appliedProxyMode = "system";
           appliedPacData = null;
+          persistAppliedProxy();
         }
         proxyApplied = true;
       } catch (e) {
@@ -2316,6 +2378,7 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
         await chrome.proxy.settings.set({ value: { mode: "system" }, scope: "regular" });
         appliedProxyMode = "system";
         appliedPacData = null;
+        persistAppliedProxy();
       }
       proxyApplied = true;
     } catch (e) {
@@ -2352,18 +2415,18 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
     console.debug("[ASG] Geolocation privacy API not available, skipping:", e.message);
   }
 
-  // Kill-switch state already set above; update based on tunnel state.
-  // "cfg" is included: it is the state left behind when chrome.proxy.settings
-  // .set() failed (a rejected PAC, a config Chrome refused). At that moment
-  // the browser is not using the proxy the user configured, so clearing the
-  // block here would drop straight to DIRECT with the real IP - the exact
-  // fail-open the mandatory PAC is supposed to prevent. Blocking in "cfg" is
-  // safe because this branch requires hasProxyOrVPN (a route to protect).
+  // Kill-switch: the single authoritative write happened above (blockDesired).
+  // Here we only CORRECT it if the proxy apply just changed tunnelState to
+  // "cfg" (a rejected PAC / a refused config) - at that moment the browser is
+  // not using the proxy the user configured, so clearing the block would drop
+  // straight to DIRECT with the real IP, the exact fail-open the mandatory PAC
+  // is meant to prevent. In the normal case this recomputes the same value and
+  // setBlock is a no-op, so no rule is rewritten. "cfg" is safe to block on
+  // because the branch still requires a route (hasProxyOrVPN) to protect.
   const isWarmupOrDown = tunnelState === "warmup" || tunnelState === "down" || tunnelState === "cfg";
-  if (killSwitch && enabled && isWarmupOrDown && hasProxyOrVPN) {
-    await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
-  } else {
-    await setBlock(false, settings.bypass, compatSitesFor(settings.spoof));
+  const blockFinal = killSwitch && enabled && isWarmupOrDown && hasProxyOrVPN;
+  if (blockFinal !== blockDesired) {
+    await setBlock(blockFinal, settings.bypass, compatSitesFor(settings.spoof));
   }
 
   // Apply Accept-Language header after kill-switch
@@ -2375,7 +2438,7 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
   await applyUserAgentHeader(profile, enabled);
 
   // Update runtime - compute checks before creating newRt to avoid circular reference
-  const rtForChecks = { ...rt, tunnelState };
+  const rtForChecks = { ...rt, tunnelState, vpnDetected, vpnAdapterActive, vpnMethod };
   const checks = buildChecks(settings, profile, measuredExit, vpnDetected, vpnAdapterActive, rtForChecks);
   if (measuredExit && realIp && measuredExit.ip === realIp) realIpLeak = true;
   // Which identity should the popup show? With a measurement, exactly the
@@ -2918,7 +2981,12 @@ function buildChecks(settings, profile, measuredExit, vpnDetected, vpnAdapterAct
     { id: "canvas", ok: settings.spoof?.canvasNoise !== false },
     { id: "webgl", ok: settings.spoof?.webglSpoof !== false },
     { id: "audio", ok: settings.spoof?.audioNoise !== false },
-    { id: "vpn", ok: !vpnDetected || vpnAdapterActive, warn: vpnDetected && !vpnAdapterActive },
+    // A detected system tunnel is a pass when an adapter is active OR when it
+    // was recognised honestly from the exit IP (the only signal available on
+    // Linux, where chrome.system.network does not exist). Only a detected-but-
+    // unverified interface stays a warning.
+    { id: "vpn", ok: !vpnDetected || vpnAdapterActive || rt.vpnMethod === "exit-ip",
+      warn: vpnDetected && !vpnAdapterActive && rt.vpnMethod !== "exit-ip" },
     { id: "profile", ok: enforceProfile
       ? profileConsistent(settings, profile, measuredExit)
       : (vpnAdapterActive || measuredExit !== null) }
@@ -3496,14 +3564,41 @@ const PROXY_ERROR_CODES = [
 ];
 let lastProxyFailureAt = 0;
 // Tracks the block state actually installed, so applyAll and the probe alarm do
-// not rewrite the same DNR rule on every run (see setBlock). Reset to null on
-// worker restart, which is safe: the next setBlock re-asserts the rule once.
+// not rewrite the same DNR rule on every run (see setBlock). Left null on worker
+// restart ON PURPOSE: the block is the security-critical rule, so re-asserting
+// it once after a wake is the fail-closed choice (a hydrating value that did not
+// match Chrome's real rule state could otherwise skip a needed arm).
 let appliedBlock = null;
 // The PAC text last handed to Chrome. Re-installing an identical PAC every
 // cycle reconfigures the proxy while requests are in flight, which is a real
-// source of visible flapping; an unchanged PAC is a no-op.
+// source of visible flapping; an unchanged PAC is a no-op. Unlike the block,
+// this is a pure optimisation, so it is persisted across the frequent MV3
+// service-worker evictions (below) - otherwise every wake re-installed the same
+// PAC. chrome.proxy config survives an SW restart, so a restored value reflects
+// what Chrome still holds.
 let appliedPacData = null;
 let appliedProxyMode = null;
+// Hydrate the PAC/proxy-mode shadow from session storage once per worker wake.
+// chrome.storage.session is in-memory and is cleared when the browser closes,
+// which is exactly when a fresh apply is due.
+let appliedStateReady = (async () => {
+  try {
+    const d = await chrome.storage.session.get("asg-applied-proxy");
+    const a = d && d["asg-applied-proxy"];
+    if (a) {
+      if (typeof a.pac === "string" || a.pac === null) appliedPacData = a.pac;
+      if (typeof a.mode === "string" || a.mode === null) appliedProxyMode = a.mode;
+    }
+  } catch (e) {}
+})();
+function persistAppliedProxy() {
+  try {
+    const p = chrome.storage.session.set({
+      "asg-applied-proxy": { pac: appliedPacData, mode: appliedProxyMode }
+    });
+    if (p && typeof p.catch === "function") p.catch(() => {});
+  } catch (e) {}
+}
 // Debounce for proxy-config errors (see sealNow): one profile-wide event must
 // not seal the browser on its own.
 let lastSealAt = 0;

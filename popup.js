@@ -404,13 +404,20 @@ function render(r) {
     const vpnDetail = $("vpnDetail");
     const vpnChip = $("vpnChip");
     const method = VPN_METHOD_NOTE[r.vpnMethod] || "";
+    // On Linux/Windows no adapter is visible to the extension (the interface
+    // scan is ChromeOS-only), so a system tunnel is recognised from the exit IP
+    // instead. Name the interface only when one was actually seen; otherwise say
+    // "detected via <method>" so the banner never claims an "unknown adapter".
+    const iface = r.vpnInterface ? interfaceLabel(r.vpnInterface) : "";
     if (r.vpnAdapterActive) {
-      vpnDetail.textContent = `Full-tunnel active via ${interfaceLabel(r.vpnInterface)} — profile adapted to ${COUNTRY_EN[r.vpnExitCountry] || r.vpnExitCountry || "exit node"}${method ? " · " + method : ""}`;
+      const via = iface ? `via ${iface}` : (method ? `via ${method}` : "");
+      vpnDetail.textContent = `Full-tunnel active${via ? " " + via : ""} — profile adapted to ${COUNTRY_EN[r.vpnExitCountry] || r.vpnExitCountry || "exit node"}${method && iface ? " · " + method : ""}`;
       vpnChip.className = "chip up";
       vpnChip.querySelector(".dot").style.background = "var(--cyan)";
       vpnChip.querySelector("span:last-child").textContent = "ADAPTED";
     } else {
-      vpnDetail.textContent = `Tunnel detected via ${interfaceLabel(r.vpnInterface)} — adapting profile…${method ? " · " + method : ""}`;
+      const via = iface ? `via ${iface}` : (method ? `via ${method}` : "");
+      vpnDetail.textContent = `Tunnel detected${via ? " " + via : ""} — adapting profile…${method && iface ? " · " + method : ""}`;
       vpnChip.className = "chip warmup";
       vpnChip.querySelector(".dot").style.background = "var(--amber)";
       vpnChip.querySelector("span:last-child").textContent = "ADAPTING";

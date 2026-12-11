@@ -90,11 +90,11 @@ padding, so no mark is ever geometrically over a translucent control.
 
 ## 7. Icon
 
-`icons/build.mjs` renders `icon16/48/128.svg` + `.png` with `sharp` from
-independently authored per-size SVG sources. The mark is **"The Sentinel
-Crown"**: a prince's three-point crown fused into the top edge of a
-security shield, with a keyhole carved out of its core. The 16px master
-is pure filled mass (no `<text>`, no strokes, no filters) so it survives
-a browser toolbar; 48 and 128 add engraved circuit traces, nodes and an
-NP monogram. Two colours only: teal mark on a deep slate tile; all hard
-edges use integer or half-pixel coordinates with `crispEdges`.
+`icons/make_icons.py` renders `icon16/48/128.png` with Pillow, drawn
+natively at each size (never a downscaled copy). The mark is the ASG
+**tunnel gate**: an arch with an arrow passing through it — "traffic goes
+through, in and out" — in the project's cyan on a deep teal-slate tile.
+Pure filled mass with no strokes or filters, so 16px survives a browser
+toolbar. The same generator (and the same family shape) is shared with the
+other Nerdy Prince projects so the set reads as one family; only the hue and
+the glyph change per project.

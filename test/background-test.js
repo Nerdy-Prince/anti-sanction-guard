@@ -614,6 +614,24 @@ async function main() {
   ok(Array.isArray(sealRt.alSealHistory) && sealRt.alSealHistory.length === 1 &&
     sealRt.alSealHistory[0].value === "ja-JP,ja;q=0.9" && sealRt.alSealHistory[0].source === "profile",
     "seal trail: one entry per distinct value, with source and country (no duplicates)");
+  // REGRESSION (v3.1 fix): the early seal and the measured profile must emit the
+  // SAME Accept-Language for a given country. The static GEO_PROFILES.acceptLanguage
+  // string disagreed with the derived one (de-DE,de;q=0.9,en-DE… vs …en-US…), so one
+  // German exit alternated between two headers and advertised languages
+  // navigator.languages never listed. Both paths must now be byte-identical.
+  {
+    const deEarly = hooks.preProfileSeal({ spoof: {} }, { exitCountry: "DE" }).value;
+    const deMeasured = hooks.effectiveProfile(hooks.DEFAULT_SETTINGS, { countryCode: "DE" }).acceptLanguage;
+    ok(deEarly === deMeasured,
+      "early seal and measured profile agree on Accept-Language for one country (" + deEarly + ")");
+    // The header must contain only languages the JS list advertises.
+    const deLangs = hooks.effectiveProfile(hooks.DEFAULT_SETTINGS, { countryCode: "DE" }).languages;
+    ok(deLangs.every((l) => deEarly.split(",").some((p) => p.trim().split(";")[0] === l)),
+      "no wire language is missing from navigator.languages (no en-DE ghost)");
+    // Real Chrome on a de-DE system ends its list with the base "en".
+    ok(deLangs[deLangs.length - 1] === "en" && deEarly.includes("en;"),
+      "a non-English profile ends with the universal trailing en (realism)");
+  }
   // Iranian sites stay DIRECT (native) even with compat on
   site = hooks.computeSiteCfg("digikala.com", sCompat, rt);
   ok(site.disabled === true && site.reason === "direct", "Iranian site still DIRECT under compat");
