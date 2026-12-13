@@ -87,7 +87,7 @@ function makeWorld(opts) {
   // Screen / ScreenOrientation (spoof.js patches Screen.prototype, never the
   // `screen` instance).
   function Screen() {}
-  for (const [k, v] of Object.entries({ width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24, pixelDepth: 24 })) {
+  for (const [k, v] of Object.entries({ width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, availTop: 25, availLeft: 0, colorDepth: 24, pixelDepth: 24 })) {
     Object.defineProperty(Screen.prototype, k, { configurable: true, enumerable: true, get() { return v; } });
   }
   function ScreenOrientation() {}
@@ -328,10 +328,11 @@ function makeWorld(opts) {
 
   ctxBridge.CustomEvent = function(type, opts) { this.type = type; this.detail = opts?.detail; };
   ctxBridge.__dispatch = dispatch;
+  ctxBridge.Navigator = Navigator;
   vm.createContext(ctxBridge);
   vm.runInContext(fs.readFileSync(SRC, "utf8"), ctxBridge, { filename: "spoof.js" });
   // context builtins are not own props of the sandbox object - expose them
-  vm.runInContext("globalThis.__api = { Date: Date, Intl: Intl };", ctxBridge);
+  vm.runInContext("globalThis.__api = { Date: Date, Intl: Intl, Number: Number, BigInt: (typeof BigInt !== 'undefined' ? BigInt : null) };", ctxBridge);
   ctxBridge.__api = vm.runInContext("globalThis.__api", ctxBridge);
   return ctxBridge;
 }
@@ -773,9 +774,98 @@ async function main() {
       "a larger profile screen is honoured verbatim");
   }
 
+  // ---- 11. locale coherence: the numeric/date default locale must follow
+  // navigator.language, not the browser UI locale. On a de-DE exit an unpatched
+  // Number#toLocaleString rendered "1,234,567.89" (en-US) while
+  // new Intl.NumberFormat().format() rendered "1.234.567,89" - the exact
+  // three-way locale mismatch a spoof check diffs.
+  console.log("locale coherence");
+  {
+    const wl = makeWorld();
+    wl.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, {
+      language: "de-DE", languages: ["de-DE", "de", "en"], languageSpoof: true
+    }));
+    const num = wl.__api.Number.prototype.toLocaleString;
+    ok(num.call(1234567.89) === (1234567.89).toLocaleString("de-DE"),
+      "Number#toLocaleString defaults to the profile locale, not the UI locale");
+    const numDesc = Object.getOwnPropertyDescriptor(wl.__api.Number.prototype, "toLocaleString");
+    ok(numDesc.value.name === "toLocaleString",
+      "patched Number#toLocaleString keeps the native name");
+  }
+
+  // ---- 12. screen availTop/availLeft must agree with availHeight. Leaving
+  // them native produced "a reserved bar at the top (availTop>0) but the FULL
+  // height available (availHeight===height)", which is impossible.
+  console.log("screen offsets coherence");
+  {
+    const ws = makeWorld();
+    ws.window.innerWidth = 1440;
+    ws.window.innerHeight = 900;
+    ws.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, {
+      screenResolutionSpoof: true, screenWidth: 1920, screenHeight: 1080
+    }));
+    ok(ws.screen.availTop === 0 && ws.screen.availLeft === 0,
+      "availTop/availLeft are pinned to 0 consistent with availHeight===height ("
+      + ws.screen.availTop + "," + ws.screen.availLeft + ")");
+  }
+
+  // ---- 13. a patched getter must keep the native descriptor `.name`
+  // ("get width"), a cheap detection check that the toString mask does not cover.
+  console.log("getter name coherence");
+  {
+    const wn = makeWorld();
+    wn.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, {
+      screenResolutionSpoof: true, screenWidth: 1920, screenHeight: 1080
+    }));
+    const wd = Object.getOwnPropertyDescriptor(wn.Screen.prototype, "width");
+    ok(wd.get.name === "get width",
+      "patched screen.width getter keeps the native name (got \"" + wd.get.name + "\")");
+  }
+
+  // ---- 14. RTCPeerConnection.prototype.constructor must point back at the
+  // visible constructor (native Chrome: pc.constructor === RTCPeerConnection).
+  console.log("RTC constructor coherence");
+  {
+    const wr = makeWorld({ webrtc: true });
+    wr.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, { webrtcMask: true }));
+    ok(wr.window.RTCPeerConnection.prototype.constructor === wr.window.RTCPeerConnection,
+      "RTCPeerConnection.prototype.constructor points at the visible constructor");
+  }
+
+  // ---- 15. getHighEntropyValues must NOT fabricate a platformVersion the wire
+  // does not carry (the extension rewrites sec-ch-ua-platform but not
+  // sec-ch-ua-platform-version, so a fake "10.0.0" here contradicts the wire).
+  console.log("client-hint coherence");
+  {
+    const wc = makeWorld({ webrtc: false });
+    // Force the UA-family rewrite path: Windows profile against a non-Windows UA.
+    // userAgent lives on Navigator.prototype as a getter, so redefine it there.
+    Object.defineProperty(wc.Navigator.prototype, "userAgent", {
+      configurable: true, enumerable: true,
+      get() { return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"; }
+    });
+    // The patch lives on NavigatorUAData.prototype, so userAgentData must be a
+    // prototype-based instance (as in real Chrome), not a plain object literal.
+    function NavigatorUAData() {}
+    Object.defineProperty(NavigatorUAData.prototype, "platform", { configurable: true, enumerable: true, get() { return "Linux"; } });
+    NavigatorUAData.prototype.getHighEntropyValues = async () => ({
+      platform: "Linux", platformVersion: "6.8.0", architecture: "x86", bitness: "64",
+      mobile: false, model: "", brands: [{ brand: "Chromium", version: "131" }]
+    });
+    wc.NavigatorUAData = NavigatorUAData;
+    wc.navigator.userAgentData = Object.create(NavigatorUAData.prototype);
+    wc.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, {
+      platformSpoof: true, platform: "Win32",
+      webglSpoof: true, webglVendor: "Google Inc. (NVIDIA)",
+      webglRenderer: "ANGLE (NVIDIA, NVIDIA GeForce GTX 1060 Direct3D11 vs_5_0 ps_5_0, D3D11)"
+    }));
+    const hev = await wc.navigator.userAgentData.getHighEntropyValues(["platformVersion"]);
+    ok(hev.platform === "Windows" && hev.platformVersion === "6.8.0",
+      "getHighEntropyValues moves the platform FAMILY but leaves platformVersion as the REAL wire value (got platform=\"" + hev.platform + "\", platformVersion=\"" + hev.platformVersion + "\")");
+  }
+
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");
   if (failures) process.exit(1);
 }
-
 main().catch((e) => { console.error("HARNESS ERROR:", e); process.exit(1); });
 

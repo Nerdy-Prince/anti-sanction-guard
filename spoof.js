@@ -182,7 +182,23 @@
         d.configurable = existing.configurable;
         if ("value" in descriptor && "value" in existing) d.writable = existing.writable;
         if (descriptor.get) {
-          if (typeof descriptor.get === "function") markNative(descriptor.get, existing.get);
+          if (typeof descriptor.get === "function") {
+            markNative(descriptor.get, existing.get);
+            // A patched getter must also keep the native `.name` ("get width").
+            // markNative() only masks Function.prototype.toString; the name is a
+            // separate, cheap "was this descriptor replaced?" check
+            // (getOwnPropertyDescriptor(...).get.name) that the toString mask
+            // does not cover, so a bare arrow getter gave the game away.
+            try {
+              if (!descriptor.get.name) {
+                const nativeName = existing.get && existing.get.name;
+                Object.defineProperty(descriptor.get, "name", {
+                  value: nativeName && /^get\s/.test(nativeName) ? nativeName : ("get " + prop),
+                  configurable: true
+                });
+              }
+            } catch (e) {}
+          }
           if (existing.set) d.set = existing.set;
         }
       } else {
@@ -450,13 +466,20 @@
       // with their real body (and the internal names ORIGINALS / getTz), which
       // was the one local-time method a detector could unmask. nativeProxy
       // keeps the native text and the native name while injecting the zone.
+      //
+      // The default LOCALE is aligned too. Previously an implicit locale was
+      // passed straight through, so on a de-DE exit `new Date().toLocaleDateString()`
+      // rendered in the browser's UI locale (en-US order) while
+      // navigator.language said de-DE and Intl.DateTimeFormat() was rewritten to
+      // de-DE - a three-way locale contradiction a spoof check diffs directly.
       for (const name of ["toLocaleString", "toLocaleDateString", "toLocaleTimeString"]) {
         const native = ORIGINALS.Date[name];
         Date.prototype[name] = nativeProxy(native, {
           apply(target, self, args) {
+            const locales = args[0] === undefined ? (CFG.languageSpoof ? CFG.language : undefined) : args[0];
             const opts = args[1] ? { ...args[1] } : {};
             if (!opts.timeZone) opts.timeZone = getTz();
-            return Reflect.apply(target, self, [args[0], opts]);
+            return Reflect.apply(target, self, [locales, opts]);
           }
         });
       }
@@ -660,6 +683,31 @@
       // add three non-native own properties to objects that every detector
       // inspects, and would still be weaker than the header rule - so it is not
       // done. Nothing in the page can observe the difference.
+
+      // Number.prototype.toLocaleString defaults to the BROWSER UI locale, not
+      // to navigator.language. Left native, `(1234567.89).toLocaleString()`
+      // returned the en-US grouped form ("1,234,567.89") on a de-DE exit, while
+      // navigator.language said "de-DE" and `new Intl.NumberFormat().format()`
+      // returned "1.234.567,89" - the exact three-way locale mismatch a spoof
+      // check looks for. Default an implicit locale to the profile language;
+      // an explicit one still wins.
+      try {
+        const numToLocale = Number.prototype.toLocaleString;
+        patchNative(Number.prototype, "toLocaleString", function toLocaleString(locales, options) {
+          const locs = locales === undefined ? getLang() : locales;
+          return numToLocale.call(this, locs, options);
+        }, numToLocale);
+      } catch (e) {}
+      // BigInt.prototype.toLocaleString mirrors the same default.
+      try {
+        if (typeof BigInt !== "undefined" && BigInt.prototype && BigInt.prototype.toLocaleString) {
+          const bigToLocale = BigInt.prototype.toLocaleString;
+          patchNative(BigInt.prototype, "toLocaleString", function toLocaleString(locales, options) {
+            const locs = locales === undefined ? getLang() : locales;
+            return bigToLocale.call(this, locs, options);
+          }, bigToLocale);
+        }
+      } catch (e) {}
     }
 
     // --- 3. GEOLOCATION SPOOFING ---
@@ -831,6 +879,17 @@
           return new origRTCPeerConnection(...args);
         };
         WrappedRTCPeerConnection.prototype = origRTCPeerConnection.prototype;
+        // `RTCPeerConnection.prototype.constructor` must point back at the
+        // visible constructor. After merely reassigning window.RTCPeerConnection
+        // it still pointed at the hidden original, so
+        // `pc.constructor === RTCPeerConnection` was FALSE where native Chrome
+        // is TRUE - one identity check unmasked the hook. Date and Intl above
+        // already fix their own constructor; this is the RTCPeerConnection half.
+        try {
+          Object.defineProperty(origRTCPeerConnection.prototype, "constructor", {
+            value: WrappedRTCPeerConnection, writable: true, enumerable: false, configurable: true
+          });
+        } catch (e) {}
 
         // Also patch the original prototype so direct instantiation works (for test compatibility)
         // Every wrapper here is a plain (non-async) function installed through
@@ -1217,6 +1276,15 @@
       defGetter(S, "height", () => sh);
       defGetter(S, "availWidth", () => sw);
       defGetter(S, "availHeight", () => availH);
+      // availTop/availLeft MUST move with height/availHeight. They were left
+      // native, so the real machine reported (e.g.) availTop=25 (a reserved
+      // bar) while the spoof claimed availHeight === height - a reserved strip
+      // at the top with the FULL height still available, which is impossible.
+      // The chosen stance is an auto-hidden taskbar (availHeight === height),
+      // and that is only coherent when the offset is 0 on both axes, so the
+      // offsets are pinned to 0 to match.
+      defGetter(S, "availTop", () => 0);
+      defGetter(S, "availLeft", () => 0);
       defGetter(S, "colorDepth", () => CFG.colorDepth);
       defGetter(S, "pixelDepth", () => CFG.colorDepth);
       // `this` is undefined here (strict-mode plain call): `this.ScreenOrientation`
@@ -1283,13 +1351,18 @@
             const patched = function getHighEntropyValues(hints) {
               return origHighEntropy.call(this, hints).then((data) => {
                 try {
-                  // Version fields stay genuine; only the platform family moves.
+                  // Only the platform FAMILY moves, and it moves on the wire too
+                  // (the DNR rule sets sec-ch-ua-platform), so the two views
+                  // still agree on it. The other high-entropy fields
+                  // (platformVersion, model, wow64, ...) are left as the REAL
+                  // values: the wire genuinely carries the real ones (the
+                  // extension does not rewrite them), so fabricating a Windows
+                  // "10.0.0" here while the wire says what a Linux build really
+                  // reports was a hard cross-source contradiction - the exact
+                  // thing a strict check diffs. platform/architecture/bitness
+                  // happen to be identical between the two anyway; only
+                  // platformVersion differed.
                   data.platform = wantWindows ? "Windows" : "macOS";
-                  data.platformVersion = wantWindows ? "10.0.0" : "15.0.0";
-                  data.architecture = wantWindows ? "x86" : "arm";
-                  data.bitness = "64";
-                  data.model = "";
-                  data.wow64 = false;
                 } catch (e) {}
                 return data;
               });

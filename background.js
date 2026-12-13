@@ -465,12 +465,23 @@ const PROTECTION_PRESETS = [
   // level 9 - + بلاک جئولوکیشن + تحمل یک خطا
   { level: 9, name: "حداکثری", blurb: "بلاک جئولوکیشن و تحمل یک خطا در کاوش تونل", webrtcMask: true, canvasNoise: true, audioNoise: true,
     clientRectsNoise: false, fontNoise: false, webglSpoof: true, screenSpoof: true,
-    geolocation: "block", failTolerance: 1, probeIntervalSec: 30,
+    geolocation: "block", failTolerance: 2, probeIntervalSec: 30,
     enforceProfile: true, zeroLeakMode: true, strictMode: false, compatForcedOff: true },
   // level 10 - پارانویا: + حالت سخت
-  { level: 10, name: "پارانویا", blurb: "حالت سخت: اولین خطا کل شبکه را می‌بندد", webrtcMask: true, canvasNoise: true, audioNoise: true,
+  // NOTE on failTolerance: it is deliberately 2, not 1, at BOTH 9 and 10. A
+  // bare probe TIMEOUT is ambiguous - through a chained exit (home -> relay ->
+  // exit) a single 6 s miss is routine, not proof the tunnel is dead. Sealing
+  // the whole browser on that one miss armed the DNR block-all mid-navigation,
+  // so a request to a strict site returned ERR_BLOCKED_BY_CLIENT, which reads
+  // exactly like a failed bot challenge; the next cycle unblocked and the next
+  // blip re-blocked. `strictMode` still gives the paranoid level zero tolerance
+  // where it matters: a CONFIRMED proxy failure (onProxyError, or a proxy-error
+  // on a document) seals on the very first event (see noteProxyFailure/sealNow).
+  // The mandatory PAC already fails closed on its own during any blip, so the
+  // one-miss seal added no real protection - only the flap.
+  { level: 10, name: "پارانویا", blurb: "حالت سخت: اولین خطای واقعی پروکسی کل شبکه را می‌بندد", webrtcMask: true, canvasNoise: true, audioNoise: true,
     clientRectsNoise: false, fontNoise: false, webglSpoof: true, screenSpoof: true,
-    geolocation: "block", failTolerance: 1, probeIntervalSec: 30,
+    geolocation: "block", failTolerance: 2, probeIntervalSec: 30,
     enforceProfile: true, zeroLeakMode: true, strictMode: true, compatForcedOff: true }
 ];
 
@@ -566,6 +577,11 @@ const DEFAULT_SETTINGS = {
     platformSpoof: true,
     hardwareConcurrencySpoof: true,
     deviceMemorySpoof: true,
+    // Keep the HOST's OS family instead of claiming the country profile's
+    // Windows triple. A Windows UA over the Linux font set is the classic
+    // bot-check tell; the OS is not a region signal, so aligning it costs no
+    // privacy and removes the contradiction (see alignProfileToHost).
+    osAlign: true,
     // Level 5 toggles: canvas + audio noise only. Nothing that changes layout,
     // geometry or GPU strings - that is what keeps the middle of the scale from
     // breaking sites.
@@ -895,6 +911,72 @@ function acceptLanguageHeader(languages) {
   return list.map((v, i) => i === 0 ? v : `${v};q=${(1.0 - i * 0.1).toFixed(1)}`).join(",");
 }
 
+// ---------------------------------------------------------------------------
+// OS-FAMILY ALIGNMENT
+// ---------------------------------------------------------------------------
+// The GPU strings in GEO_PROFILES are all Windows/D3D11 renderers. Presenting
+// one on a Linux/macOS host produces the single most damaging fingerprint
+// contradiction there is: a "Windows" UA + navigator.platform="Win32" sitting
+// over the host browser's OWN font set (font width probing enumerates the OS,
+// and no Windows core font is installed here). Cloudflare's challenge tests
+// exactly this. Worse, it buys nothing against sanctions - the OS family is not
+// a region signal.
+//
+// With osAlign on (the default), the profile keeps the HOST's real OS family and
+// swaps in a GPU/platform triple that family actually produces, so fonts, UA,
+// navigator.platform, userAgentData.platform and the WebGL renderer all name ONE
+// machine. Set spoof.osAlign = false to keep the country profile's Windows triple
+// (only sensible on a Windows host).
+function hostOsFamily() {
+  let ua = "";
+  try { ua = String((typeof navigator !== "undefined" && navigator.userAgent) || ""); } catch (e) {}
+  if (/Windows NT/i.test(ua)) return "windows";
+  if (/Macintosh|Mac OS X/i.test(ua)) return "macos";
+  if (/CrOS/i.test(ua)) return "chromeos";
+  return "linux";
+}
+
+// A GPU/platform triple each real family actually reports (a stock ANGLE string
+// for that family - never a hardware name on macOS/Linux, which is what real
+// Chrome emits there).
+const FAMILY_GPU = {
+  windows: {
+    platform: "Win32",
+    webglVendor: "Google Inc. (NVIDIA)",
+    webglRenderer: "ANGLE (NVIDIA, NVIDIA GeForce GTX 1060 Direct3D11 vs_5_0 ps_5_0, D3D11)"
+  },
+  macos: {
+    platform: "MacIntel",
+    webglVendor: "Google Inc. (Apple)",
+    webglRenderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)"
+  },
+  linux: {
+    platform: "Linux x86_64",
+    webglVendor: "Google Inc. (Intel)",
+    webglRenderer: "ANGLE (Intel, Mesa Intel(R) Graphics (RPL-U), OpenGL 4.6)"
+  },
+  chromeos: {
+    platform: "Linux x86_64",
+    webglVendor: "Google Inc. (Intel)",
+    webglRenderer: "ANGLE (Intel, Intel(R) UHD Graphics (Comet Lake), OpenGL 4.5)"
+  }
+};
+
+// Rewrite a profile's OS-identifying fields to the host family, so nothing on
+// the machine contradicts the claim. No-op unless osAlign is on.
+function alignProfileToHost(profile, sp) {
+  if (!profile || sp.osAlign === false) return profile;
+  if (!profile.platformSpoof && !profile.webglSpoof) return profile;
+  const fam = FAMILY_GPU[hostOsFamily()] || FAMILY_GPU.windows;
+  if (profile.platformSpoof) profile.platform = fam.platform;
+  if (profile.webglSpoof) {
+    profile.webglVendor = fam.webglVendor;
+    profile.webglRenderer = fam.webglRenderer;
+  }
+  return profile;
+}
+
+
 function effectiveProfile(settings, measuredExit) {
   const sp = settings.spoof || {};
   const adv = settings.advanced || {};
@@ -922,7 +1004,7 @@ function effectiveProfile(settings, measuredExit) {
     // own zone and locale: the popup clock, the page clock and the wire header
     // would then describe two different places. Manual values are only read
     // in the explicit manual branch below.
-    return {
+    return alignProfileToHost({
       timezone: measuredTz || geo.timezone,
       language: geo.locale,
       languages: buildLanguages(geo.locale),
@@ -959,12 +1041,12 @@ function effectiveProfile(settings, measuredExit) {
       screenResolution: sp.screenResolutionSpoof !== false ? geo.screenResolution : null,
       // Measured exit info for verification
       measuredExit: measuredExit
-    };
+    }, sp);
   }
   // Manual profile - fallback to neutral defaults when no geo
   const tz = sp.timezone || "UTC";
   const lang = sp.language || "en-US";
-  return {
+  return alignProfileToHost({
     timezone: validTz(tz) ? tz : "UTC",
     language: validLang(lang) ? lang : "en-US",
     languages: buildLanguages(validLang(lang) ? lang : "en-US"),
@@ -994,7 +1076,7 @@ function effectiveProfile(settings, measuredExit) {
     deviceMemorySpoof: sp.deviceMemorySpoof !== false,
     deviceMemory: sp.deviceMemorySpoof !== false ? 8 : null,
     screenResolution: sp.screenResolutionSpoof !== false ? [1920, 1080] : null
-  };
+  }, sp);
 }
 
 // ================================================================
@@ -1013,7 +1095,7 @@ let vpnDetectionCache = {
 // Through a chained exit (home node -> relay -> internet) a 2.5 s deadline is
 // regularly missed on the first request after idle. That used to look like "no
 // geo data" and, at worst, like a dead tunnel. Four seconds still fails fast.
-const EXIT_PROBE_TIMEOUT_MS = 4000;
+const EXIT_PROBE_TIMEOUT_MS = 6000;
 // Geo refresh from the popup uses a much shorter deadline: the popup is
 // answered from the persisted measurement immediately and this deadline only
 // bounds the background re-measurement. A slow provider costs the UI nothing.
@@ -2700,8 +2782,12 @@ async function probeCycle() {
   const adv = settings.advanced || {};
   const killSwitch = tunnel.killSwitch !== false || adv.zeroLeakMode === true;
   const tunnelMode = tunnel.mode || "system";
-  // Strict mode has zero tolerance: the first failed probe seals the tunnel.
-  const failTolerance = adv.strictMode === true ? 1 : (tunnel.failTolerance || 2);
+  // Strict mode does NOT tighten the TIMEOUT tolerance here: a bare probe
+  // timeout through a chained exit is routine, and sealing the browser on one
+  // miss is the flap this file now avoids (see the level 10 preset note).
+  // strictMode's zero tolerance lives where the signal is unambiguous - a
+  // CONFIRMED proxy failure in noteProxyFailure()/sealNow().
+  const failTolerance = tunnel.failTolerance || 2;
   // POLICY (fail-closed): the block is armed from the first unconfirmed cycle -
   // every warm-up branch below calls setBlock(true). failTolerance therefore
   // does NOT delay the block; it only decides how many consecutive failures
@@ -3932,6 +4018,8 @@ function __hooks() {
     buildPacScript,
     effectiveProfile,
     getGeoProfile,
+    alignProfileToHost,
+    hostOsFamily,
     buildAcceptLanguage,
     acceptLanguageHeader,
     buildLanguages,

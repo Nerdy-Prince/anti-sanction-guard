@@ -3,7 +3,34 @@
 A **Manifest V3 Chrome extension** that runs a **SOCKS5 / SOCKS4 / HTTP / HTTPS** proxy across the whole browser with a **fail-closed kill-switch**, auto-detects the **exit country / city / coordinates**, aligns **timezone, language and geolocation** with the exit node, blocks WebRTC/DNS/Canvas/WebGL/AudioContext leaks, adds **per-install fingerprint noise**, reports an **exit-node quality check** (registered country, registry name, owner), and keeps **Iranian domains always DIRECT**.
 
 > Built by **[@Nerdy-Prince](https://github.com/Nerdy-Prince)** — Nerdy Prince security architecture and visual identity.
-> **Version 3.2.0** · MIT licensed · no telemetry, no remote calls beyond the public probe/geo endpoints listed below.
+> **Version 3.3.0** · MIT licensed · no telemetry, no remote calls beyond the public probe/geo endpoints listed below.
+
+### Highlights of v3.3 — quieter on strict sites (Claude / ChatGPT / Cloudflare)
+
+- **No more kill-switch flapping at the top of the dial.** Levels 9 and 10 no
+  longer seal the whole browser on a *single* probe timeout. Through a chained
+  exit (home → relay → exit) one 6 s miss is routine, and sealing on it armed the
+  DNR block-all mid-navigation — so a request to a strict site returned
+  `ERR_BLOCKED_BY_CLIENT`, which reads exactly like a failed bot challenge, then
+  unblocked and re-blocked on the next blip. `strictMode` (level 10) still gives
+  zero tolerance where the signal is unambiguous: a **confirmed** proxy failure
+  (`onProxyError`, or a proxy error on a document) seals on the very first event.
+- **The OS family now matches the host.** The country profiles shipped
+  Windows/D3D11 GPU strings, so a Linux/macOS host showed a “Windows” UA over its
+  own Linux font set — the classic OS-spoof tell a bot check diffs. The profile
+  now keeps the host’s real family and swaps in a renderer string that family
+  actually reports, so fonts, UA, `navigator.platform`, `userAgentData.platform`
+  and WebGL all name one machine. (`spoof.osAlign:false` restores the old triple.)
+- **Client hints agree across the wire and the page.** The JS no longer fabricates
+  a Windows `platformVersion` that the wire never carries; only the platform
+  *family* moves, and it moves on both sides.
+- **Locale is coherent.** `Number.prototype.toLocaleString` (and the `Date`
+  `toLocale*` defaults) now follow `navigator.language`, instead of rendering in
+  the browser UI locale while `Intl` and `navigator.languages` said otherwise.
+- **Hook tells closed:** patched getters keep their native `.name` (e.g.
+  `get width`); `RTCPeerConnection.prototype.constructor` points back at the
+  visible constructor; `screen.availTop/availLeft` are pinned to 0 so they no
+  longer contradict `availHeight === height`; `about:blank` iframes are covered.
 
 ### Highlights of v3.2
 

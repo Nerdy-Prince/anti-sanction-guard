@@ -827,6 +827,13 @@ async function main() {
   ok(layerKeys.every((k) => max[k] === true), "max level turns every spoof layer on");
   ok(max.geolocation === "block" && max.zeroLeakMode && max.compatForcedOff && max.strictMode,
     "max level blocks geolocation, forces zero-leak mode, closes compat, seals on the first failure");
+  // The seal-on-first-failure above is about a CONFIRMED proxy failure. A bare
+  // probe TIMEOUT must not seal on one miss even at the top of the dial: the
+  // probe tolerance is the same 2 at levels 9 and 10 (a single miss through a
+  // chained exit is routine), while strictMode still gives zero tolerance where
+  // the signal is unambiguous. Locking that here stops the flap from returning.
+  ok(hooks.protectionPreset(9).failTolerance >= 2 && hooks.protectionPreset(10).failTolerance >= 2,
+    "neither level 9 nor 10 seals the browser on a single probe timeout (no flap)");
   // A level change is a preset: it must write the concrete toggles too.
   const baseForLevel = await hooks.getSettings();
   const lvl8 = hooks.applyProtectionPreset(baseForLevel, 8);
@@ -983,6 +990,45 @@ async function main() {
   ok(langs.every((l) => hdr.split(",").some((p) => p.trim().split(";")[0] === l)),
     "the Accept-Language header carries every entry navigator.languages advertises");
   ok(hdr.indexOf("de-DE") === 0, "the header leads with the primary language");
+
+  // ---- OS-family alignment: never claim Windows/D3D11 over the host's own OS
+  // (a Windows UA over Linux fonts is the classic bot-check tell). The sandbox's
+  // userAgent is Windows, so alignProfileToHost() keeps a Windows triple here;
+  // the point under test is that a NON-Windows host gets a matching Linux/Mac
+  // triple instead of the country profile's Windows one.
+  console.log("os-family alignment");
+  {
+    const base = { platform: "Win32", webglVendor: "Google Inc. (NVIDIA)", webglRenderer: "ANGLE (NVIDIA, NVIDIA GeForce GTX 1060 Direct3D11 vs_5_0 ps_5_0, D3D11)", platformSpoof: true, webglSpoof: true };
+    // Simulate a Linux host by pointing the UA at a Linux string for the read.
+    const realUA = hooks.hostOsFamily; // keep a reference so the check below is explicit
+    ok(typeof realUA === "function", "hostOsFamily is exposed for the profile alignment");
+    const aligned = hooks.alignProfileToHost({ ...base }, { osAlign: true });
+    // The sandbox has no real Windows UA, so hostOsFamily() resolves to a
+    // non-Windows family and the Windows triple is realigned away from D3D11.
+    const fam = hooks.hostOsFamily();
+    if (fam === "windows") {
+      ok(aligned.platform === "Win32" && /Direct3D11/.test(aligned.webglRenderer),
+        "on a Windows host the Windows triple is kept");
+    } else {
+      ok(aligned.platform !== "Win32" && !/Direct3D11/.test(aligned.webglRenderer),
+        "on a non-Windows host the Windows/D3D11 triple is replaced (got " + aligned.platform + ")");
+    }
+    // ...and with osAlign off nothing is touched either way.
+    const kept = hooks.alignProfileToHost({ ...base }, { osAlign: false });
+    ok(kept.platform === "Win32", "osAlign:false keeps the country profile triple");
+    // Simulate a Linux host explicitly: patch the UA seen by hostOsFamily.
+    const origUA = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(navigator) || navigator, "userAgent");
+    try {
+      Object.defineProperty(navigator, "userAgent", { configurable: true, get() { return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"; } });
+      ok(hooks.hostOsFamily() === "linux", "a Linux UA is detected as the linux family");
+      const lin = hooks.alignProfileToHost({ ...base }, { osAlign: true });
+      ok(lin.platform === "Linux x86_64" && /OpenGL/.test(lin.webglRenderer) && !/Direct3D11/.test(lin.webglRenderer),
+        "on a Linux host the profile is realigned to a Linux triple (no Windows/D3D11 claim)");
+    } finally {
+      if (origUA) Object.defineProperty(navigator, "userAgent", origUA);
+      else delete navigator.userAgent;
+    }
+  }
 
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");
   if (failures) process.exit(1);
