@@ -3,7 +3,48 @@
 A **Manifest V3 Chrome extension** that runs a **SOCKS5 / SOCKS4 / HTTP / HTTPS** proxy across the whole browser with a **fail-closed kill-switch**, auto-detects the **exit country / city / coordinates**, aligns **timezone, language and geolocation** with the exit node, blocks WebRTC/DNS/Canvas/WebGL/AudioContext leaks, adds **per-install fingerprint noise**, reports an **exit-node quality check** (registered country, registry name, owner), and keeps **Iranian domains always DIRECT**.
 
 > Built by **[@Nerdy-Prince](https://github.com/Nerdy-Prince)** — Nerdy Prince security architecture and visual identity.
-> **Version 3.3.0** · MIT licensed · no telemetry, no remote calls beyond the public probe/geo endpoints listed below.
+> **Version 3.4.0** · MIT licensed · no telemetry, no remote calls beyond the public probe/geo endpoints listed below.
+
+### Highlights of v3.4 — works with *any* VPN, not just one
+
+- **System mode no longer overrides your OS tunnel with a proxy to nowhere.**
+  The old engine, in `system` mode, installed a *mandatory* PAC pointing at the
+  configured proxy (default `127.0.0.1:10808`) whenever it could not see an
+  adapter — and on Linux/Windows it can never see a TUN. So a perfectly good
+  system VPN (WireGuard, Clash/mihomo, sing-box, Hiddify, a v2rayN/Shadowsocks
+  **system-proxy**, …) was overridden by a PAC to a port only one VPN happened to
+  serve; every other setup got `ERR_PROXY_CONNECTION_FAILED` and the kill-switch
+  sealed the browser. **System mode now always defers to the OS** (`mode:"system"`)
+  and never installs the extension’s own PAC. The configured proxy is used only
+  in proxy mode.
+- **Detection is behavioural, so it works on every platform.** `chrome.system.network`
+  is not even usable by an ordinary MV3 extension outside ChromeOS, and no API can
+  read the OS proxy. The authoritative signal is now a live exit probe: a foreign
+  exit measured while the browser is on the OS route (no PAC installed) *is* a live
+  system tunnel — reported honestly as `exit-ip` — whether it is a TUN, an OS
+  system-proxy, or another extension.
+- **The default proxy can no longer seal a browser with no VPN.** The kill-switch
+  now arms only when there is an *intended* tunnel to protect (a real proxy route
+  in proxy mode, or a system tunnel actually seen). A shape-valid default port
+  that listens on nothing no longer counts as a route.
+- **Another proxy extension no longer causes a permanent block.** If
+  `chrome.proxy.settings.set` is refused because another extension owns the
+  setting, the guard now *surrenders* to that route instead of treating the throw
+  as a dead tunnel and sealing the browser forever.
+- **No more drop-and-reconnect flapping.** The route (system vs the extension’s
+  PAC) is sticky and only a *confirmed* failure changes it, so a single probe miss
+  can never rewrite `chrome.proxy` while requests are in flight. `probeCycle`,
+  `noteProxyFailure` and `sealNow` are now serialised in the same critical section
+  as `applyAll`, so a fresh failure can’t be clobbered by a stale runtime snapshot,
+  and two overlapping probe runs can’t double- or under-count failures.
+- **The last measured exit survives MV3 service-worker eviction** (persisted in
+  session storage), so a healthy tunnel is not re-probed and warm-up-blocked every
+  ~30 s.
+- **Robust exit measurement.** Added `api.ip.sb` + `api.country.is` so a
+  datacenter/Tor exit that rate-limits or 403s the older providers can still be
+  measured, and non-country tokens (`T1`, `EU`) are rejected so a bogus country can
+  never build a profile. The exit’s IP family is derived from the address, so an
+  IPv6 exit advertises the right WebRTC candidate family.
 
 ### Highlights of v3.3 — quieter on strict sites (Claude / ChatGPT / Cloudflare)
 
@@ -37,7 +78,7 @@ A **Manifest V3 Chrome extension** that runs a **SOCKS5 / SOCKS4 / HTTP / HTTPS*
 - **The flapping is gone at the root.** Every `applyAll` run used to *arm* the kill-switch block near the top and then *disarm* it further down when the tunnel was healthy — two DNR writes per ~30 s cycle with several awaited proxy/WebRTC/header reconfigurations in between. That window was a real sub-second blanket block on a healthy tunnel. The final block state is now computed once and written once.
 - **One Accept-Language per exit.** The early seal read a static per-country string while the measured profile derived its own from the language list, so the same German exit alternated between two headers (`…en-DE;q=0.8,en;q=0.7` vs `…en-US;q=0.8`) and advertised a language `navigator.languages` never listed. Both paths now derive from the same source.
 - **Realistic `navigator.languages`.** A non-English profile now ends with the base `en` (`["de-DE","de","en-US","en"]`), exactly as a real de-DE Chrome reports; the wire header follows.
-- **System-VPN detection works on Linux/Windows.** `chrome.system.network` is ChromeOS-only, so the adapter scan could never see a TUN (arman-vpn, WireGuard, Clash…) and the feature was silently dead. A live probe that measures a foreign exit in `system` mode is now reported honestly as `exit-ip`, so the popup banner and the VPN check reflect reality.
+- **System-VPN detection works on Linux/Windows.** The `system.network` permission behind `chrome.system.network` is allowlisted to platform apps, so an ordinary extension cannot use the adapter scan, and no API exposes the OS proxy. A live probe that measures a foreign exit in `system` mode is now reported honestly as `exit-ip`, so the popup banner and the VPN check reflect reality.
 - **No PAC rewrite on every service-worker wake.** The MV3 worker is evicted every ~30 s; the applied-PAC shadow is now persisted so an unchanged PAC is not re-installed on each wake.
 
 ### Highlights of v3.1
@@ -78,8 +119,9 @@ npm run test:live # live consistency audit + UI screenshots (needs Chrome for Te
 ### Privacy
 
 No telemetry and no analytics. The only network calls are the public IP/geo endpoints
-(`ipapi.co`, `ipwho.is`, `ipinfo.io`, `ifconfig.me`, `api.ipify.org`), the public RDAP
-registries (for the exit-quality check), and loopback probes for local proxy auto-detect.
+(`ipapi.co`, `ipwho.is`, `api.ip.sb`, `ipinfo.io`, `ifconfig.me`, `api.ipify.org`,
+`api.country.is`), the public RDAP registries (for the exit-quality check), and loopback
+probes for local proxy auto-detect.
 
 ---
 
@@ -95,7 +137,25 @@ registries (for the exit-quality check), and loopback probes for local proxy aut
 
 ---
 
-## ۰) تازه در نسخهٔ ۳.۰.۰
+## ۰) تازه در نسخهٔ ۳.۴.۰ — با هر وی‌پی‌اِنی کار می‌کند، نه فقط یکی
+
+موتور قبلی در حالت «SYSTEM VPN» هر بار که آداپتور تونل را نمی‌دید (و روی لینوکس/ویندوز
+هرگز نمی‌بیند)، یک PAC اجباری به پروکسیِ تنظیم‌شده (پیش‌فرض `127.0.0.1:10808`) نصب می‌کرد و
+بنابراین تونل سیستمیِ سالم را با یک پروکسی به پورت مُرده بازنویسی می‌کرد؛ فقط وی‌پی‌اِنی که
+اتفاقاً روی همان پورت گوش می‌داد کار می‌کرد و بقیه `ERR_PROXY_CONNECTION_FAILED` می‌گرفتند و
+کیل‌سوییچ کل مرورگر را می‌بست. اصلاح‌ها:
+
+| # | اصلاح | چرا مهم است |
+|---|---|---|
+| ۱ | **حالت system دیگر تونل سیستم را با پروکسیِ خود بازنویسی نمی‌کند** | همیشه به OS واگذار می‌کند (`mode:"system"`)، پس TUN و پروکسیِ سیستمی و هر وی‌پی‌اِنی کار می‌کند. پروکسیِ تنظیم‌شده فقط در حالت proxy به‌کار می‌رود. |
+| ۲ | **تشخیص رفتاری (exit-ip) روی هر پلتفرم** | `chrome.system.network` حتی برای افزونهٔ معمولی در لینوکس/ویندوز در دسترس نیست و OS proxy هم خوانده نمی‌شود؛ پس یک خروج خارجی روی مسیر OS خودش اثباتِ تونل زنده است. |
+| ۳ | **پروکسیِ پیش‌فرض دیگر مرورگرِ بدون وی‌پی‌اِن را نمی‌بندد** | کیلسوییچ فقط وقتی مسلح می‌شود که «قصدِ تونل‌زدن» باشد (مسیر پروکسی واقعی یا تونل سیستمیِ دیده‌شده). |
+| ۴ | **افزونهٔ پروکسیِ دیگر باعث بلاک دائمی نمی‌شود** | اگر کروم `controlled_by_other_extensions` بدهد، تسلیم می‌شویم نه اینکه خطا را تونلِ مرده فرض کنیم. |
+| ۵ | **پایان قطع/وصل نامتناسب** | مسیر (system یا PAC) چسبنده است و فقط یک خطای *تأییدشده* آن را عوض می‌کند؛ `probeCycle` و `noteProxyFailure` و `sealNow` هم با `applyAll` سریال شدند تا نوشتنِ کهنه، خطای تازه را پاک نکند. |
+| ۶ | **زنده‌ماندنِ آخرین خروج در طول eviction** (session storage) | تونلِ سالم هر ~۳۰ ثانیه دوباره پروب و warm-up-block نمی‌شود. |
+| ۷ | **اندازه‌گیری مقاوم خروج** — افزودن `api.ip.sb` و `api.country.is` | خروجِ دیتاسنتر/تور که به providerهای قبلی rate-limit/۴۰۳ می‌دهد هم اندازه‌گیری می‌شود؛ توکن‌های غیرکشوری (`T1`، `EU`) رد می‌شوند و خانوادهٔ IP خروج از خودِ آدرس مشتق می‌شود. |
+
+## ۰.۱) تازه در نسخهٔ ۳.۰.۰
 
 نسخهٔ ۳ همان موتور سخت‌شدهٔ نسخهٔ ۲ است به‌علاوهٔ مجموعه‌ای از اصلاح‌های امنیت و هم‌خوانیِ فینگرپرینت
 که هرکدام یک تست قفل‌کنندهٔ جدید دارند:

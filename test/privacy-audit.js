@@ -29,6 +29,12 @@ const ALLOWED_URLS = [
   "https://ipinfo.io/",
   "https://api.ipify.org",
   "https://ifconfig.me/",
+  // Reliable public geo/address echo endpoints (no telemetry, no keys): ip.sb
+  // answers a plain geo record and country.is an address->country record. They
+  // exist so a datacenter/Tor exit that rate-limits or 403s ipinfo/ipapi can
+  // still be measured (a measurement that never lands leaves the tunnel stuck).
+  "https://api.ip.sb/",
+  "https://api.country.is/",
   // Exit-node quality checks: public registry (RDAP) + org lookup, on demand.
   "https://rdap.org/",
   "https://rdap.arin.net/",

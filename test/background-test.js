@@ -175,10 +175,15 @@ function jsonResp(obj) {
 async function main() {
   const env = makeChrome();
   let fetchMode = "up"; // up | down | leak
+  // A real TUN/system-proxy carries traffic at the OS level regardless of the
+  // chrome.proxy mode the extension sets. The fake network keys "tunneled" on
+  // mode==="pac_script", so system-mode sections flip this to model a live OS
+  // tunnel (the whole point of the system-route fix).
+  let systemTunnelActive = false;
 
   const fetchStub = async (url) => {
     const mode = env.getProxy() && env.getProxy().mode;
-    const tunneled = mode === "pac_script";
+    const tunneled = mode === "pac_script" || (mode === "system" && systemTunnelActive);
     const u = String(url);
 
     // When not tunneled (initial real IP measurement), return JSON for ipapi.co
@@ -193,6 +198,14 @@ async function main() {
     }
     if (!tunneled && u.indexOf("ifconfig.me") !== -1) {
       return jsonResp({ ip_addr: REAL_IP, country_code: "IR", city: "Tehran", isp: "Iran ISP", latitude: 35.6892, longitude: 51.3890 });
+    }
+    // ipwho.is must also answer with the real (Iranian) exit when not tunneled,
+    // or a bare system-mode apply would see a "foreign" answer from one provider
+    // and wrongly believe an OS tunnel is present.
+    if (!tunneled && u.indexOf("ipwho.is") !== -1) {
+      return jsonResp({ success: true, ip: REAL_IP, country_code: "IR", country: "Iran",
+        city: "Tehran", latitude: 35.6892, longitude: 51.3890, timezone: { id: "Asia/Tehran" },
+        connection: { isp: "Iran ISP", asn: 12345 } });
     }
 
     if (fetchMode === "down") throw new Error("net::ERR_PROXY_CONNECTION_FAILED");
@@ -252,6 +265,17 @@ async function main() {
   const tick = () => new Promise((r) => setTimeout(r, 20));
 
   // ---- 1. initial apply: warm-up block + PAC + baseline ----
+  // Seed PROXY mode for this first half of the suite: these sections exercise
+  // the extension's own PAC route (proxy-VPN mode), where the extension DOES own
+  // the browser proxy. System mode (where an OS tunnel owns the route and the
+  // extension must never install its own PAC) is covered separately below in
+  // "system mode never overrides the OS route".
+  // Write DIRECTLY into the store (not via storage.local.set) so the change
+  // listener does not fire an extra applyAll before the one under test.
+  env.store.settings = {
+    ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS)),
+    tunnel: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.tunnel)), mode: "proxy" }
+  };
   await hooks.applyAll();
   await tick();
   console.log("initial apply");
@@ -1028,6 +1052,91 @@ async function main() {
       if (origUA) Object.defineProperty(navigator, "userAgent", origUA);
       else delete navigator.userAgent;
     }
+  }
+
+  // ── System mode must NEVER override the OS route (the root-cause fix) ──
+  // The user reported that detection/tunnel "only worked for arman-vpn". The
+  // cause: in system mode the engine installed a mandatory PAC to the configured
+  // proxy (default 127.0.0.1:10808) whenever it could not see an adapter. On
+  // Linux/Windows the adapter scan cannot see a TUN, so a perfectly working
+  // system VPN was overridden by a PAC pointing at a port only arman happened to
+  // serve. System mode must defer to the OS (mode:"system") and never install
+  // the extension's own PAC.
+  console.log("system mode never overrides the OS route");
+  {
+    // Put the engine in system mode and clear any leaked proxy state.
+    env.store.settings = {
+      ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS)),
+      tunnel: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.tunnel)), mode: "system" }
+    };
+    // Start from a UI "system" proxy so the assertion is about the PAC decision,
+    // not a leftover from the previous section.
+    env.store.runtime = { ...(env.store.runtime || {}), tunnelState: "unknown", vpnDetected: false, vpnAdapterActive: false, vpnExitCountry: null };
+    // Clear any block left over from the earlier sections and reset the engine's
+    // memoized block/PAC shadows so this section starts from a cold, truthful
+    // state (a fresh worker wake has appliedBlock=null and no PAC installed).
+    // Drain the serialized applyAll chain first: the previous section's
+    // patchSettings write queued a storage-change applyAll that would otherwise
+    // re-latch the old vpnDetected onto the runtime after we reset it.
+    await tick();
+    await new Promise((r) => setTimeout(r, 60));
+    env.store.runtime = { ...(env.store.runtime || {}), tunnelState: "unknown", vpnDetected: false, vpnAdapterActive: false, vpnExitCountry: null, vpnMethod: null };
+    await hooks.setBlock(false, [], []);
+    await env.chrome.proxy.settings.set({ value: { mode: "system" } });
+    // No OS tunnel yet: a bare system-mode apply must not seal anything. Use a
+    // FRESH trigger so the live probe runs (a stale cached exit from earlier
+    // sections must not be mistaken for a current tunnel).
+    systemTunnelActive = false;
+    await hooks.applyAll(undefined, "startup");
+    await tick();
+    const p = env.getProxy();
+    ok(p && p.mode === "system",
+      "system mode applies chrome.proxy mode:\"system\" (defers to the OS tunnel)");
+    ok(!(p && p.pacScript),
+      "system mode installs NO PAC - a working OS tunnel (TUN/system-proxy) is never overridden");
+
+    // The shape-valid default proxy must not, by itself, count as a tunnel worth
+    // sealing. With no VPN detected, the kill-switch must stay OPEN.
+    const rt0 = await hooks.getRuntime();
+    ok(!rt0.vpnDetected && !rt0.vpnAdapterActive, "no VPN detected in a bare system-mode apply");
+    ok(!env.dynamicRules.some((r) => r.id === hooks.DNR_BLOCK_ID),
+      "the shape-valid default proxy does not seal a browser with no VPN (the old trap)");
+
+    // Now a real OS tunnel comes up (TUN / system-proxy): traffic leaves foreign
+    // while chrome.proxy stays mode:"system".
+    systemTunnelActive = true;
+    fetchMode = "up";
+    await hooks.probeCycle();
+    await tick();
+    const rt1 = await hooks.getRuntime();
+    ok(rt1.vpnDetected === true && rt1.vpnMethod === "exit-ip" && rt1.vpnAdapterActive === true,
+      "a foreign exit on the system route is detected as a live system tunnel (exit-ip)");
+    ok(rt1.tunnelState === "up" && !env.dynamicRules.some((r) => r.id === hooks.DNR_BLOCK_ID),
+      "the detected system tunnel is up and unblocked");
+    ok(env.getProxy().mode === "system",
+      "the detection did NOT install a PAC (it still defers to the OS route)");
+
+    // tunnelIntent: the bare default proxy is not intent; a detected system
+    // tunnel is.
+    ok(hooks.tunnelIntent({ tunnel: { mode: "system" }, proxy: hooks.DEFAULT_SETTINGS.proxy }, {}) === false,
+      "tunnelIntent: a bare default proxy is not intent to tunnel (nothing to seal)");
+    ok(hooks.tunnelIntent({ tunnel: { mode: "system" }, proxy: hooks.DEFAULT_SETTINGS.proxy }, { vpnDetected: true }) === true,
+      "tunnelIntent: a detected system tunnel IS intent to tunnel (sealing allowed)");
+    ok(hooks.proxyIsRoute({ tunnel: { mode: "proxy" }, proxy: hooks.DEFAULT_SETTINGS.proxy }, {}) === true,
+      "proxyIsRoute: proxy mode uses the configured proxy");
+    ok(hooks.proxyIsRoute({ tunnel: { mode: "system" }, proxy: hooks.DEFAULT_SETTINGS.proxy }, {}) === false,
+      "proxyIsRoute: system mode never uses the extension's proxy");
+  }
+
+  console.log("exit country validation");
+  {
+    ok(hooks.isRealCountryCode("DE") === true && hooks.isRealCountryCode("IR") === true,
+      "a real ISO alpha-2 country code is accepted");
+    ok(hooks.isRealCountryCode("T1") === false,
+      "country.is's Tor marker \"T1\" is rejected (it must never build a profile)");
+    ok(hooks.isRealCountryCode("EU") === false && hooks.isRealCountryCode("") === false &&
+      hooks.isRealCountryCode("DEU") === false && hooks.isRealCountryCode("d1") === false,
+      "continent tokens, empty strings and non-2-letter values are rejected");
   }
 
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");

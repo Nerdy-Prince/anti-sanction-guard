@@ -71,7 +71,7 @@ const CHECK_META = {
 // How the tunnel was recognised, in plain words, appended to the VPN banner.
 const VPN_METHOD_NOTE = {
   "interface": "adapter",
-  "exit-ip": "foreign exit IP",
+  "exit-ip": "foreign exit IP (OS tunnel / system proxy)",
   "system-proxy-extension": "another extension holds the proxy",
   "interface-unverified": "adapter seen, exit unverified",
   "interface-leak": "adapter up but exit is local"

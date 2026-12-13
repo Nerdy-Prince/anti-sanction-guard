@@ -1142,6 +1142,33 @@ const VPN_FRESH_TRIGGERS = new Set([
 // Last measured exit and when it was measured, for instant re-application.
 let lastKnownVPNExit = null;
 let lastKnownVPNExitAt = 0;
+// The MV3 service worker is evicted every ~30 s, which used to wipe the exit
+// above and defeat the cached-healthy fast path: every wake re-probed (and could
+// warm-up-block a perfectly healthy tunnel). Persist the last exit in session
+// storage so a fresh wake re-hydrates it exactly as appliedPacData is. Session
+// storage is in-memory and cleared on browser close, which is correct: a new
+// browser session should re-measure.
+let exitCacheHydrated = false;
+async function hydrateExitCache() {
+  if (exitCacheHydrated) return;
+  exitCacheHydrated = true;
+  try {
+    const d = await chrome.storage.session.get("asg-last-exit");
+    const a = d && d["asg-last-exit"];
+    if (a && a.exit && typeof a.at === "number" && !lastKnownVPNExit) {
+      lastKnownVPNExit = a.exit;
+      lastKnownVPNExitAt = a.at;
+    }
+  } catch (e) {}
+}
+function persistExitCache() {
+  try {
+    const p = chrome.storage.session.set({
+      "asg-last-exit": { exit: lastKnownVPNExit, at: lastKnownVPNExitAt }
+    });
+    if (p && typeof p.catch === "function") p.catch(() => {});
+  } catch (e) {}
+}
 
 async function detectSystemVPN(forceFresh = false) {
   // Return cached result if valid and not forced
@@ -1256,7 +1283,7 @@ async function detectSystemProxyControl() {
 const EXIT_ENDPOINTS = [
   {
     url: "https://ipapi.co/json/",
-    parse: (d) => ({ cc: d.country_code || d.countryCode, country: d.country_name, city: d.city, ip: d.ip, isp: d.org || d.isp, lat: d.latitude, lng: d.longitude, tz: d.timezone })
+    parse: (d) => (d && d.error ? {} : ({ cc: d.country_code || d.countryCode, country: d.country_name, city: d.city, ip: d.ip, isp: d.org || d.isp, lat: d.latitude, lng: d.longitude, tz: d.timezone }))
   },
   {
     url: "https://ipwho.is/",
@@ -1265,6 +1292,14 @@ const EXIT_ENDPOINTS = [
       isp: d.connection && d.connection.isp, lat: d.latitude, lng: d.longitude,
       tz: (d.timezone && d.timezone.id) || d.timezone
     }))
+  },
+  {
+    // api.ip.sb answers a plain JSON geo record with country_code AND the exit's
+    // own IANA timezone + coordinates, and does not rate-limit or 403 the way
+    // ipinfo/ipapi do from datacenter/Tor exits. It is the most reliable of the
+    // set, so it sits high in the priority order.
+    url: "https://api.ip.sb/geoip",
+    parse: (d) => ({ cc: d.country_code, country: d.country, city: d.city, ip: d.ip, isp: d.isp || d.organization, lat: d.latitude, lng: d.longitude, tz: d.timezone })
   },
   {
     url: "https://ipinfo.io/json",
@@ -1277,7 +1312,9 @@ const EXIT_ENDPOINTS = [
     url: "https://ifconfig.me/all.json",
     parse: (d) => ({ cc: d.country_code, country: d.country, city: d.city, ip: d.ip_addr, isp: d.isp, lat: d.latitude, lng: d.longitude, tz: d.timezone })
   },
-  { url: "https://api.ipify.org?format=json", parse: (d) => ({ ip: d.ip }) }
+  // Address-only last resort: the country is resolved for the returned address.
+  { url: "https://api.ipify.org?format=json", parse: (d) => ({ ip: d.ip }) },
+  { url: "https://api.country.is/", parse: (d) => ({ cc: d.country, ip: d.ip, country: d.country }) }
 ];
 
 // ================================================================
@@ -1312,6 +1349,16 @@ const NAME_TO_ISO = {
   "norway": "NO", "denmark": "DK", "belgium": "BE", "austria": "AT", "ireland": "IE",
   "turkey": "TR", "india": "IN", "brazil": "BR", "south korea": "KR", "hong kong": "HK"
 };
+
+// A provider may return a non-country token in the country field: country.is
+// reports "T1" for anything in Tor's anonymisation range, and some return "EU"
+// (a continent) or "XX". None of those is a real ISO 3166-1 alpha-2 country, and
+// feeding one into getGeoProfile() fabricates a bogus timezone/locale (the
+// "it says T1" profile). Only a real country code may ever win a measurement.
+function isRealCountryCode(cc) {
+  const s = String(cc || "").toUpperCase();
+  return /^[A-Z]{2}$/.test(s) && s !== "T1" && s !== "EU" && s !== "XX" && s !== "ZZ";
+}
 
 // Walk an RDAP document and pull the registration country. The country lives in
 // different shapes depending on the registry, so try the top-level field first,
@@ -1498,6 +1545,10 @@ async function lookupCountryForIp(ip, timeoutMs = EXIT_PROBE_TIMEOUT_MS) {
       }))
     },
     {
+      url: "https://api.ip.sb/geoip/" + ipPath,
+      parse: (d) => ({ cc: d.country_code, country: d.country, city: d.city, ip: d.ip, isp: d.isp || d.organization, lat: d.latitude, lng: d.longitude, tz: d.timezone })
+    },
+    {
       url: "https://ipapi.co/" + ipPath + "/json/",
       parse: (d) => ({ cc: d.country_code, country: d.country_name, city: d.city, ip: d.ip, isp: d.org, lat: d.latitude, lng: d.longitude, tz: d.timezone })
     }
@@ -1550,9 +1601,21 @@ function coherentExit(countryCode, answers) {
     lat: hasCoords ? lat : (fb.lat ? fb.lat : null),
     lng: hasCoords ? lng : (fb.lng ? fb.lng : null),
     timezone: validTz(tz) ? tz : geo.timezone,
+    // The exit's address family, derived from the address itself (a ':' means
+    // IPv6). WebRTC SDP spoofing builds the exit candidate from this; a
+    // hard-coded "IPv4" made an IPv6 exit advertise the wrong family.
+    ipFamily: ipFamilyOf(pick("ip") || ""),
     source: (source[0] && source[0].source) || null,
     measuredAt: Date.now()
   };
+}
+
+// IPv4 vs IPv6 from the literal, never assumed. Anything ambiguous (no address)
+// defaults to IPv4, which is the common case and the safe WebRTC default.
+function ipFamilyOf(ip) {
+  const s = String(ip || "");
+  if (s.indexOf(":") !== -1) return "IPv6";
+  return "IPv4";
 }
 
 function toFiniteOrNull(value) {
@@ -1567,8 +1630,9 @@ async function fetchExitEndpoint(ep, timeoutMs = EXIT_PROBE_TIMEOUT_MS) {
     const resp = await fetch(ep.url, { signal: controller.signal, cache: "no-store", credentials: "omit" });
     if (!resp.ok) return null;
     const parsed = ep.parse(await resp.json());
+    const cc = (parsed.cc || "").toUpperCase() || null;
     return {
-      countryCode: (parsed.cc || "").toUpperCase() || null,
+      countryCode: isRealCountryCode(cc) ? cc : null,
       country: parsed.country || parsed.cc || null,
       city: parsed.city || "",
       ip: parsed.ip || "",
@@ -1638,6 +1702,7 @@ async function probeExitEndpoints(timeoutMs = EXIT_PROBE_TIMEOUT_MS) {
   if (best && best.countryCode) {
     lastKnownVPNExit = best;
     lastKnownVPNExitAt = Date.now();
+    persistExitCache();
   }
   return best;
 }
@@ -1648,7 +1713,6 @@ function recentExit(maxAgeMs) {
   if (!lastKnownVPNExit || Date.now() - lastKnownVPNExitAt >= maxAgeMs) return null;
   return lastKnownVPNExit;
 }
-
 // Which route produced a measurement? A cached successful exit only proves
 // that THIS route worked. If the proxy port, scheme, tunnel mode or master
 // switch changed, the old measurement says nothing about the new route and
@@ -1705,6 +1769,74 @@ async function probeVPNExitCountry(useCache = true) {
 function proxyConfigValid(p) {
   return p && PROXY_SCHEMES.includes(p.scheme) && validHost(p.host) && validPort(p.port);
 }
+
+// ================================================================
+// TUNNEL ROUTE MODEL
+// ================================================================
+// The browser can reach the internet through a tunnel in exactly two ways:
+//
+//   system  the OS owns the route. This is EVERY kind of system-level VPN:
+//           a TUN adapter (WireGuard, arman-vpn, Clash/mihomo, sing-box,
+//           Hiddify, tun2socks…), an OS system-proxy (v2rayN / Clash / a
+//           Shadowsocks client in "system proxy" mode, GNOME or Windows
+//           Internet-Options proxy), or another extension holding chrome.proxy.
+//           Chrome's mode:"system" means "use whatever the OS says", so it
+//           carries ALL of these without the extension needing to know which.
+//   pac     the extension itself routes every non-bypass request through the
+//           SOCKS/HTTP proxy the user configured (the "proxy VPN" mode).
+//
+// The two modes map exactly onto the two controls the options page offers, and
+// the fix is to STOP mixing them: the old engine, in system mode, installed a
+// mandatory PAC pointing at the configured proxy (default 127.0.0.1:10808)
+// whenever it could not see an adapter - and it can never see a TUN adapter on
+// Linux/Windows, so it installed that PAC over a perfectly working system
+// tunnel. Only a VPN that happened to listen on that exact port survived, which
+// is why detection "worked for arman and nothing else". System mode now always
+// uses mode:"system" and never overrides the OS route with the extension's own
+// PAC; the configured proxy is used only in proxy mode (see proxyIsRoute).
+function desiredRouteKind(settings, rt) {
+  const mode = (settings && settings.tunnel && settings.tunnel.mode) || "system";
+  return mode === "proxy" ? "pac" : "system";
+}
+
+// Does the extension's OWN proxy carry the tunnel? Only in proxy mode with a
+// usable proxy configured. This is separate from proxyConfigValid() (a pure
+// shape check): a *parseable* default port is not evidence that anything
+// listens on it.
+function proxyIsRoute(settings, rt) {
+  if (desiredRouteKind(settings, rt) !== "pac") return false;
+  return proxyConfigValid(settings && settings.proxy);
+}
+
+// Should the kill-switch be allowed to seal the browser? Sealing is only ever
+// justified when the user MEANS to be tunnelled but the route is not carrying
+// traffic, so the intent is:
+//   - proxy mode: a usable proxy is configured;
+//   - system mode: a system tunnel has been SEEN this session (rt.vpnDetected is
+//     latched - see applyAllInner). The default proxy is shape-valid for every
+//     user but listens on nothing, so it must never, by itself, seal a browser
+//     that has no VPN at all.
+function tunnelIntent(settings, rt) {
+  if (proxyIsRoute(settings, rt)) return true;
+  return !!(rt && (rt.vpnDetected === true || rt.vpnAdapterActive === true));
+}
+
+// Who controls chrome.proxy right now? Chrome will refuse a set() with
+// "controlled_by_other_extensions"; reading the level first lets us surrender
+// to the other route instead of throwing (a throw here used to arm the
+// kill-switch permanently and seal a browser whose only sin was installing a
+// second proxy extension).
+async function proxyControlLevel() {
+  try {
+    if (!chrome.proxy?.settings?.get) return null;
+    const cur = await chrome.proxy.settings.get({ incognito: false });
+    return (cur && cur.levelOfControl) || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+
 
 // Local proxy auto-detect. MV3 exposes no raw socket API, so the only signal a
 // service worker can gather is "did an HTTP request to 127.0.0.1:PORT get a
@@ -2169,18 +2301,31 @@ function sealAcceptLanguage(settings, rt, enabled) {
 // before the failure landed. Serialise them: calls keep the order they arrived
 // in and never run two at once. A rejected run must not poison the queue, so the
 // stored chain swallows the error while the caller still receives it.
+//
+// probeCycle is serialised through the SAME chain (see probeCycle). It used to
+// run unsynchronised: the alarm, the PROBE_NOW message and a storage-change
+// re-apply could all run it at once, each reading the same failCount and writing
+// it back as +1 - so two real misses showed as one (delayed sealing) or two
+// paths raced to the tolerance (premature sealing). One critical section fixes
+// both. Inside it, probeCycle calls applyAllInner directly (not applyAll), so it
+// never deadlocks waiting on the section it already holds.
 let applyAllChain = Promise.resolve();
-function applyAll(settings, trigger = "init", probeMeasuredExit = null, rtPatch = null) {
-  const run = () => applyAllInner(settings, trigger, probeMeasuredExit, rtPatch);
-  const result = applyAllChain.then(run, run);
+function withStateLock(fn) {
+  const result = applyAllChain.then(fn, fn);
   applyAllChain = result.then(() => {}, () => {});
   return result;
+}
+function applyAll(settings, trigger = "init", probeMeasuredExit = null, rtPatch = null) {
+  return withStateLock(() => applyAllInner(settings, trigger, probeMeasuredExit, rtPatch));
 }
 
 async function applyAllInner(settings, trigger = "init", probeMeasuredExit = null, rtPatch = null) {
   // Make sure the PAC/proxy-mode shadow has been hydrated from session storage
-  // before the first proxy decision of this worker wake (see appliedStateReady).
+  // before the first proxy decision of this worker wake (see appliedStateReady),
+  // and that a pre-eviction exit measurement is available to the cached-healthy
+  // fast path (otherwise every MV3 wake re-probes and may warm-up-block).
   try { await appliedStateReady; } catch (e) {}
+  try { await hydrateExitCache(); } catch (e) {}
   // If settings not passed (test harness), fetch from storage
   if (!settings) {
     settings = await getSettings();
@@ -2243,20 +2388,25 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
     vpnInterface = rt.vpnInterface || null;
     vpnMethod = rt.vpnMethod || null;
     vpnExitCountry = rt.vpnExitCountry || reusedExit.countryCode || null;
-    // Linux fix: `chrome.system.network.getNetworkInterfaces` is a ChromeOS-only
-    // API, so on Linux/Windows the interface scan can NEVER see the TUN adapter
-    // and vpnDetected stays false forever. But a live probe that just measured a
-    // FOREIGN exit while the machine's real egress is Iranian is itself proof a
-    // system tunnel is carrying the traffic - the same fact the "exit-ip" method
-    // exists to name. Record it here (idempotently) so the popup's banner and the
-    // VPN check reflect reality. This does NOT set vpnAdapterActive: whether the
-    // system tunnel or the extension's own proxy is the route stays decided by
-    // the effectiveProxy branch, so no routing changes and no fail-open is risked.
+    // Linux fix: `chrome.system.network.getNetworkInterfaces` is not usable by
+    // an ordinary MV3 extension on Linux/Windows (the system.network permission
+    // is allowlisted to platform apps), so the interface scan can NEVER see a
+    // TUN there and vpnDetected would stay false forever. But a live probe that
+    // just measured a FOREIGN exit while the browser is on the OS route is
+    // itself proof a system tunnel is carrying the traffic - the same fact the
+    // "exit-ip" method names. Record it so the popup banner and the VPN check
+    // reflect reality.
     if (!vpnDetected && enabled && tunnelMode === "system" &&
         reusedExit && reusedExit.countryCode && reusedExit.countryCode !== "IR") {
       vpnDetected = true;
       vpnMethod = "exit-ip";
       vpnExitCountry = reusedExit.countryCode;
+      // In system mode the OS owns the route, so a live foreign exit measured on
+      // that route means the OS tunnel IS carrying traffic: mark it active so the
+      // block stays lifted and the popup/checks agree for this whole cycle. This
+      // never changes routing (system mode is already mode:"system"); it only
+      // stops the tunnel being reported as merely "detected" between cycles.
+      vpnAdapterActive = true;
     }
   } else if (enabled && vpnAutoAdapt && tunnelMode === "system") {
     // System VPN mode: detect and use system VPN interface
@@ -2324,17 +2474,22 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
     exitFresh = cached ? cachedExitIsHealthy(rt, cached, settings) : true;
     exitMeasuredNow = !cached;
     if (exitInfo && exitInfo.countryCode && exitInfo.countryCode !== "IR") {
-      measuredExit = { ...exitInfo, source: proxyConfigValid(proxy) ? "proxy-probe" : "direct-probe" };
-      if (tunnelMode === "system") {
-        // A foreign exit measured in system mode means a system tunnel is on the
-        // route. Mark it detected with the honest "exit-ip" method. Only claim the
-        // adapter is ACTIVE (which drops the extension's own PAC) when no proxy is
-        // configured: if one is, the exit could be coming from that proxy, and
-        // removing the PAC would drop the browser to DIRECT with the real IP.
+      measuredExit = { ...exitInfo, source: proxyIsRoute(settings, rt) ? "proxy-probe" : "direct-probe" };
+      if (tunnelMode === "system" && !proxyIsRoute(settings, rt)) {
+        // A foreign exit measured while the browser is on the OS route (no PAC
+        // installed) is proof a system-level tunnel is carrying the traffic -
+        // an adapter (TUN), an OS system-proxy, or another extension. This is
+        // the honest "exit-ip" method, and it is the ONLY reliable detector on
+        // Linux/Windows where the interface scan cannot see the TUN. It never
+        // implies we should install the extension's own PAC: the OS route is
+        // already working, so layering a proxy on top would break it.
         vpnDetected = true;
         vpnMethod = "exit-ip";
         vpnExitCountry = exitInfo.countryCode;
-        if (!proxyConfigValid(proxy)) vpnAdapterActive = true;
+        // A working OS route is exactly what the kill-switch waits for: mark the
+        // adapter "active" so the block stays lifted for the whole cycle. This
+        // is safe because measuredExit is a live, non-Iranian measurement.
+        if (!vpnAdapterActive) vpnAdapterActive = true;
       }
     } else if (exitInfo && exitInfo.countryCode === "IR") {
       realIp = exitInfo.ip || realIp;
@@ -2378,29 +2533,27 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
   // a real ~sub-second blanket block of every non-exempt request on a healthy
   // tunnel - exactly the "it keeps dropping and blocking for no reason"
   // signature. The final desired state depends only on tunnelState (already
-  // computed above) and hasProxyOrVPN, so compute it here and write it once.
-  // It is still written BEFORE the proxy/probes, preserving the fail-closed
-  // ordering. A PAC failure path below re-arms explicitly if it flips us to
-  // "cfg" (see the !proxyApplied guard).
-  const hasProxyOrVPN = vpnAdapterActive || vpnDetected || proxyConfigValid(proxy);
-  const blockDesired = killSwitch && enabled && hasProxyOrVPN &&
+  // computed above) and whether there is an intended tunnel to protect, so
+  // compute it here and write it once. It is still written BEFORE the
+  // proxy/probes, preserving the fail-closed ordering. A PAC failure path below
+  // re-arms explicitly if it flips us to "cfg" (see the !proxyApplied guard).
+  //
+  // hasTunnelToProtect uses tunnelIntent (NOT proxyConfigValid) so the default
+  // proxy - which is shape-valid for every user but listens on nothing - can no
+  // longer seal a browser that has no VPN at all.
+  const hasTunnelToProtect = tunnelIntent(settings, rt);
+  const blockDesired = killSwitch && enabled && hasTunnelToProtect &&
     (tunnelState === "warmup" || tunnelState === "down" || tunnelState === "cfg");
   await setBlock(blockDesired, settings.bypass, compatSitesFor(settings.spoof));
 
   let proxyApplied = false;
-  if (enabled && hasProxyOrVPN) {
+  if (enabled && hasTunnelToProtect) {
     // A live system tunnel already carries every connection. Layering the
     // extension's proxy on top would route a tunnelled connection through a
     // second hop - slower, and it defeats the exit the profile is built for.
-    let effectiveProxy = null;
-
-    if (tunnelMode === "proxy") {
-      // Proxy VPN mode: always use configured proxy if valid
-      effectiveProxy = proxyConfigValid(proxy) ? proxy : null;
-    } else {
-      // System VPN mode: system VPN takes precedence
-      effectiveProxy = vpnAdapterActive ? null : proxyConfigValid(proxy) ? proxy : null;
-    }
+    // The route is decided by desiredRouteKind (sticky), never by a single
+    // transient probe: that is what stops the pac_script <-> system flapping.
+    const effectiveProxy = proxyIsRoute(settings, rt) ? proxy : null;
 
     if (effectiveProxy) {
       const pac = buildPacScript(effectiveProxy, settings.bypass || [], compatSitesFor(settings.spoof));
@@ -2428,8 +2581,23 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
         proxyApplied = true;
       } catch (e) {
         console.error("[ASG] Proxy set failed:", e);
-        // Keep tunnelState as cfg; do NOT clear the early block - fail-closed
-        tunnelState = "cfg";
+        // Chrome refuses a set() while another extension owns chrome.proxy. That
+        // is not a failure of OUR route - it is proof that some other proxy/VPN
+        // owns the connection. Surrender to it (mode:"system" already reflects
+        // it) and keep the tunnel "up" instead of throwing: the old code set
+        // tunnelState="cfg" here, which armed the kill-switch permanently on a
+        // browser whose only sin was having a second proxy extension installed.
+        const level = await proxyControlLevel();
+        if (level === "controlled_by_other_extensions") {
+          console.warn("[ASG] Another extension controls the proxy - surrendering to it");
+          appliedProxyMode = "system";
+          appliedPacData = null;
+          proxyApplied = true;
+          tunnelState = "up";
+        } else {
+          // Keep tunnelState as cfg; do NOT clear the early block - fail-closed
+          tunnelState = "cfg";
+        }
       }
     } else {
       // No extension proxy is in charge: the system network layer is carrying
@@ -2449,7 +2617,15 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
         proxyApplied = true;
       } catch (e) {
         console.error("[ASG] Proxy system mode failed:", e);
-        tunnelState = "cfg";
+        // Another extension owning the setting is the one benign cause: it is
+        // already carrying traffic, so there is nothing to seal.
+        const level = await proxyControlLevel();
+        if (level === "controlled_by_other_extensions") {
+          proxyApplied = true;
+          tunnelState = "up";
+        } else {
+          tunnelState = "cfg";
+        }
       }
     }
   } else {
@@ -2470,7 +2646,7 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
 
   // If proxy setup failed and killSwitch is active, ensure block stays on
   // (fail-closed: no tunnel = block traffic)
-  if (!proxyApplied && killSwitch && enabled && hasProxyOrVPN) {
+  if (!proxyApplied && killSwitch && enabled && hasTunnelToProtect) {
     await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
   }
   // Apply WebRTC policy. Blocking non-proxied UDP is the only policy that
@@ -2504,9 +2680,10 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
   // straight to DIRECT with the real IP, the exact fail-open the mandatory PAC
   // is meant to prevent. In the normal case this recomputes the same value and
   // setBlock is a no-op, so no rule is rewritten. "cfg" is safe to block on
-  // because the branch still requires a route (hasProxyOrVPN) to protect.
+  // because the branch still requires an INTENDED tunnel (tunnelIntent) to
+  // protect - never the bare, shape-valid default proxy.
   const isWarmupOrDown = tunnelState === "warmup" || tunnelState === "down" || tunnelState === "cfg";
-  const blockFinal = killSwitch && enabled && isWarmupOrDown && hasProxyOrVPN;
+  const blockFinal = killSwitch && enabled && isWarmupOrDown && hasTunnelToProtect;
   if (blockFinal !== blockDesired) {
     await setBlock(blockFinal, settings.bypass, compatSitesFor(settings.spoof));
   }
@@ -2773,15 +2950,19 @@ async function broadcastSpoofConfig(profile, settings, measuredExit) {
 // ================================================================
 
 async function probeCycle() {
+  return withStateLock(() => probeCycleInner());
+}
+
+async function probeCycleInner() {
   const settings = await getSettings();
   if (!settings.enabled || settings.tunnel?.enabled === false) return;
+  try { await hydrateExitCache(); } catch (e) {}
 
   const rt = await getRuntime();
   const proxy = settings.proxy || {};
   const tunnel = settings.tunnel || {};
   const adv = settings.advanced || {};
   const killSwitch = tunnel.killSwitch !== false || adv.zeroLeakMode === true;
-  const tunnelMode = tunnel.mode || "system";
   // Strict mode does NOT tighten the TIMEOUT tolerance here: a bare probe
   // timeout through a chained exit is routine, and sealing the browser on one
   // miss is the flap this file now avoids (see the level 10 preset note).
@@ -2789,19 +2970,28 @@ async function probeCycle() {
   // CONFIRMED proxy failure in noteProxyFailure()/sealNow().
   const failTolerance = tunnel.failTolerance || 2;
   // POLICY (fail-closed): the block is armed from the first unconfirmed cycle -
-  // every warm-up branch below calls setBlock(true). failTolerance therefore
+  // every failure branch below calls setBlock(true). failTolerance therefore
   // does NOT delay the block; it only decides how many consecutive failures
   // before the tunnel is declared "down" and the user is notified. The options
   // page labels the field with exactly that meaning so it cannot mislead.
-  // A kill-switch with no route to protect would only cut the user's internet.
-  // Arm the block when a proxy or a live system tunnel is actually carrying the
-  // traffic; with neither, there is nothing to seal (and nothing to leak).
-  const hasRoute = rt.vpnAdapterActive || proxyConfigValid(proxy);
-  // Was the tunnel PROVEN up before this cycle? With mandatory:true a dead
-  // proxy fails closed by itself (requests error, they never fall back to
-  // DIRECT), so arming the DNR block on the first transient probe miss adds no
-  // protection but turns a one-off blip into "the whole browser is blocked".
-  // On a proven tunnel we therefore let failTolerance decide before sealing.
+  //
+  // hasRoute decides whether there is an INTENDED tunnel worth sealing. It must
+  // NOT be proxyConfigValid alone: the default proxy (127.0.0.1:10808) is
+  // shape-valid for every user but listens on nothing, so treating it as a route
+  // sealed browsers that had no VPN at all - the "sites all error" trap. Sealing
+  // is justified only when the user means to be tunnelled (a real proxy route in
+  // proxy mode, or a system tunnel already seen this session).
+  const hasRoute = tunnelIntent(settings, rt);
+  // Which route does the extension itself own this cycle? In system mode this is
+  // always "system" - the OS (TUN / system-proxy / another extension) carries the
+  // traffic and the extension must never override it with its own PAC. In proxy
+  // mode it is "pac". This is the sticky decision that stops the flapping.
+  const usingPac = proxyIsRoute(settings, rt);
+  // Was the tunnel PROVEN up before this cycle? With mandatory:true a dead proxy
+  // fails closed by itself (requests error, they never fall back to DIRECT), so
+  // arming the DNR block on the first transient probe miss adds no protection but
+  // turns a one-off blip into "the whole browser is blocked". On a proven tunnel
+  // we therefore let failTolerance decide before sealing.
   const wasUp = rt.tunnelState === "up";
 
   // The probes below are the first requests of the cycle, and they leave the
@@ -2809,134 +2999,110 @@ async function probeCycle() {
   // carried the system locale (see preProfileSeal).
   await sealAcceptLanguage(settings, rt, settings.enabled !== false);
 
-  // In proxy mode, probe through the configured proxy
-  if (tunnelMode === "proxy") {
-    if (proxyConfigValid(proxy)) {
-      const start = Date.now();
-      const exitInfo = await probeExitEndpoints();
-      const latency = Date.now() - start;
-      if (exitInfo && exitInfo.countryCode && exitInfo.countryCode !== "IR") {
-        const wasDown = rt.tunnelState === "down";
-        await applyAll(settings, "probe-success", { ...exitInfo, source: "probe-success" },
-          { latencyMs: latency, failCount: 0, lastProbeError: null, realIpLeak: false });
-        if (wasDown) await notifyRestore();
-        scheduleProbe(settings);
-        return;
-      }
-      if (exitInfo && exitInfo.countryCode === "IR" && exitInfo.ip) {
-        // Not-tunneled: the proxy answers but traffic still leaves from Iran.
-        // This is a real leak signal (see probeExitEndpoints: it now needs
-        // provider consensus before it is reported), so the block is armed at
-        // once regardless of tolerance. On a previously-proven tunnel the
-        // status stays "up" for the grace window instead of flapping to down;
-        // the block itself is what protects.
-        console.warn("[ASG] Not-tunneled detected - exit is Iran");
-        rt.failCount = (rt.failCount || 0) + 1;
-        rt.lastProbeError = "not-tunneled";
-        rt.realIpLeak = true;
-        rt.realIp = exitInfo.ip || rt.realIp;
-        if (rt.failCount >= failTolerance && killSwitch && hasRoute) {
-          rt.tunnelState = "down";
-        } else {
-          rt.tunnelState = wasUp ? "up" : "warmup";
-        }
-        if (killSwitch && hasRoute) await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
-        await setRuntime(rt);
-        scheduleProbe(settings);
-        return;
+  // ── FAILURE BOOKKEEPING ───────────────────────────────────────────────
+  // One helper for every failure path, so failCount is updated identically and
+  // the block decision cannot drift between the proxy and system branches.
+  const recordFailure = async (reason, extra = {}) => {
+    rt.failCount = (rt.failCount || 0) + 1;
+    rt.lastProbeError = reason;
+    Object.assign(rt, extra);
+    if (rt.failCount >= failTolerance && killSwitch && hasRoute) {
+      rt.tunnelState = "down";
+      await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+      await setRuntime(rt);
+      if (tunnel.notify) {
+        chrome.notifications.create("asg-killswitch", {
+          type: "basic",
+          iconUrl: "icons/icon48.png",
+          title: "AntiSanction Guard — Kill Switch Activated",
+          message: "Tunnel down. All traffic blocked for your safety."
+        });
       }
     } else {
-      // Proxy mode but no valid proxy config
-      rt.failCount = (rt.failCount || 0) + 1;
-      rt.lastProbeError = "no-proxy";
-      if (rt.failCount >= failTolerance && killSwitch && hasRoute) {
-        rt.tunnelState = "down";
+      // A proven tunnel keeps its last-good status through a single miss (this is
+      // the no-flap grace window); an unproven one stays in warm-up with the
+      // block armed.
+      rt.tunnelState = wasUp ? "up" : "warmup";
+      if (!wasUp && killSwitch && hasRoute) {
         await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
-      } else {
-        rt.tunnelState = wasUp ? "up" : "warmup";
-        if (!wasUp && killSwitch && hasRoute) await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
       }
       await setRuntime(rt);
+    }
+  };
+
+  // A successful measurement of a foreign exit: record it and let applyAll write
+  // the full state (profile, header, block lift) exactly once. applyAllInner is
+  // called directly because probeCycle already holds the state lock.
+  const recordSuccess = async (exitInfo, extra = {}) => {
+    const wasDown = rt.tunnelState === "down";
+    await applyAllInner(settings, usingPac ? "probe-success" : "vpn-probe",
+      { ...exitInfo, source: usingPac ? "probe-success" : "vpn-probe" },
+      { failCount: 0, lastProbeError: null, realIpLeak: false, ...extra });
+    if (wasDown) await notifyRestore();
+  };
+
+  // ── PROXY (PAC) ROUTE ─────────────────────────────────────────────────
+  if (usingPac) {
+    if (!proxyConfigValid(proxy)) {
+      // Proxy mode with no usable proxy config: there is no route to protect.
+      await recordFailure("no-proxy");
       scheduleProbe(settings);
       return;
     }
-  } else {
-    // System VPN mode: probe through system VPN
-    // A live tunnel is the route in use, so it is the only thing worth probing.
-    // The cache is ignored here: a dead tunnel must not look healthy.
-    if (rt.vpnAdapterActive) {
-      const exitInfo = await probeVPNExitCountry(false);
-      if (exitInfo && exitInfo.countryCode && exitInfo.countryCode !== "IR") {
-        await applyAll(settings, "vpn-probe", { ...exitInfo, source: "vpn-probe" },
-          { failCount: 0, lastProbeError: null, realIpLeak: false });
-        scheduleProbe(settings);
-        return;
-      }
-      console.warn("[ASG] Tunnel probe failed or leaked - falling back to kill-switch logic");
-      // The adapter is no longer proven to carry traffic. Drop the "active"
-      // claim here as well, not only on the next applyAll: the runtime is what
-      // the popup and the DNS/VPN checks read between cycles.
-      rt.vpnAdapterActive = false;
-      rt.vpnMethod = "interface-unverified";
-      rt.vpnExitCountry = null;
+    const start = Date.now();
+    const exitInfo = await probeExitEndpoints();
+    const latency = Date.now() - start;
+    if (exitInfo && exitInfo.countryCode && exitInfo.countryCode !== "IR") {
+      await recordSuccess(exitInfo, { latencyMs: latency });
+      scheduleProbe(settings);
+      return;
     }
-
-    // Probe through whatever route the browser is currently using
-    if (proxyConfigValid(proxy)) {
-      const start = Date.now();
-      const exitInfo = await probeExitEndpoints();
-      const latency = Date.now() - start;
-      if (exitInfo && exitInfo.countryCode && exitInfo.countryCode !== "IR") {
-        const wasDown = rt.tunnelState === "down";
-        await applyAll(settings, "probe-success", { ...exitInfo, source: "probe-success" },
-          { latencyMs: latency, failCount: 0, lastProbeError: null, realIpLeak: false });
-        if (wasDown) await notifyRestore();
-        scheduleProbe(settings);
-        return;
-      }
-      if (exitInfo && exitInfo.countryCode === "IR" && exitInfo.ip) {
-        // Not-tunneled: the proxy answers but traffic still leaves from Iran
-        console.warn("[ASG] Not-tunneled detected - exit is Iran");
-        rt.failCount = (rt.failCount || 0) + 1;
-        rt.lastProbeError = "not-tunneled";
-        rt.realIpLeak = true;
-        rt.realIp = exitInfo.ip || rt.realIp;
-        if (rt.failCount >= failTolerance && killSwitch && hasRoute) {
-          rt.tunnelState = "down";
-        } else {
-          rt.tunnelState = wasUp ? "up" : "warmup";
-        }
-        if (killSwitch && hasRoute) await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
-        await setRuntime(rt);
-        scheduleProbe(settings);
-        return;
-      }
+    if (exitInfo && exitInfo.countryCode === "IR" && exitInfo.ip) {
+      // Not-tunneled: the proxy answers but traffic still leaves from Iran. This
+      // is a real leak signal, so the block is armed at once regardless of
+      // tolerance. On a previously-proven tunnel the status stays "up" for the
+      // grace window instead of flapping to down; the block itself protects.
+      console.warn("[ASG] Not-tunneled detected - exit is Iran");
+      await recordFailure("not-tunneled", { realIpLeak: true, realIp: exitInfo.ip || rt.realIp });
+      scheduleProbe(settings);
+      return;
     }
+    await recordFailure("down");
+    scheduleProbe(settings);
+    return;
   }
 
-  // Probe failed (connection error or other)
-  rt.failCount = (rt.failCount || 0) + 1;
-  if (rt.failCount >= failTolerance && killSwitch && hasRoute) {
-    rt.tunnelState = "down";
-    rt.lastProbeError = "down";
-    await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
-    await setRuntime(rt);
-    if (tunnel.notify) {
-      chrome.notifications.create("asg-killswitch", {
-        type: "basic",
-        iconUrl: "icons/icon48.png",
-        title: "AntiSanction Guard — Kill Switch Activated",
-        message: "Tunnel down. All traffic blocked for your safety."
-      });
-    }
-  } else {
-    rt.tunnelState = wasUp ? "up" : "warmup";
-    // Same proven-tunnel grace as the other failure paths (see wasUp).
-    if (!wasUp && killSwitch && hasRoute) await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
-    await setRuntime(rt);
+  // ── SYSTEM (OS) ROUTE ─────────────────────────────────────────────────
+  // The OS owns the route: a TUN adapter, an OS system-proxy, or another
+  // extension. The extension never installs a PAC here, so the probe goes out
+  // through whatever the OS carries. A foreign exit is proof a system tunnel is
+  // live; an Iranian exit is proof it is not (or it leaked). This is the only
+  // reliable detector on Linux/Windows, where the interface scan cannot see a
+  // TUN (chrome.system.network is effectively ChromeOS-only / allowlisted).
+  const exitInfo = await probeVPNExitCountry(false);
+  if (exitInfo && exitInfo.countryCode && exitInfo.countryCode !== "IR") {
+    // Mark the route as carrying traffic so the block lifts for this cycle and
+    // the next apply knows a system tunnel is present. applyAllInner is called
+    // directly because probeCycle already holds the state lock.
+    await applyAllInner(settings, "vpn-probe",
+      { ...exitInfo, source: "vpn-probe" },
+      { failCount: 0, lastProbeError: null, realIpLeak: false, vpnDetected: true, vpnAdapterActive: true });
+    scheduleProbe(settings);
+    return;
   }
-
-  // Always reschedule next probe
+  if (exitInfo && exitInfo.countryCode === "IR" && exitInfo.ip) {
+    // The OS route is delivering traffic, but from Iran: nothing is tunnelled.
+    console.warn("[ASG] System route exit is Iran - not tunnelled");
+    rt.vpnAdapterActive = false;
+    await recordFailure("not-tunneled", { realIpLeak: true, realIp: exitInfo.ip || rt.realIp, vpnExitCountry: null });
+    scheduleProbe(settings);
+    return;
+  }
+  // Probe failed entirely: the route may be dead. Drop the "active" claim so the
+  // VPN check reflects reality, then count the failure.
+  rt.vpnAdapterActive = false;
+  rt.vpnExitCountry = null;
+  await recordFailure("down");
   scheduleProbe(settings);
 }
 
@@ -3597,21 +3763,28 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === PROBE_ALARM) {
     await probeCycle();
   } else if (alarm.name === VPN_CHECK_ALARM) {
-    // VPN check alarm only relevant in system mode
+    // VPN check alarm only relevant in system mode. Detection is BEHAVIOURAL
+    // here, not adapter-based: chrome.system.network cannot see a Linux/Windows
+    // TUN, so the interface scan is only a cheap hint. The authoritative signal
+    // is a fresh exit probe - a foreign exit means a system tunnel is carrying
+    // traffic; an Iranian/no answer means it is not. This is what makes a VPN
+    // that installs no visible adapter (system-proxy mode) work at all.
     if (settings.vpnAutoAdapt && (settings.tunnel?.mode || "system") === "system") {
       const rt = await getRuntime();
-      // The interface list is cheap and cached for 60 s; the exit country is
-      // what actually changes when a user switches servers, so only that is
-      // re-measured every tick.
-      const vpnInfo = await detectSystemVPN();
-      if (vpnInfo.detected !== rt.vpnDetected) {
+      // Force a fresh interface scan too (the cache is 60 s); it can only ADD a
+      // detection, never remove the behavioural one.
+      invalidateVPNCache();
+      const vpnInfo = await detectSystemVPN(true);
+      const exitInfo = await probeVPNExitCountry(false);
+      const exitForeign = !!(exitInfo && exitInfo.countryCode && exitInfo.countryCode !== "IR");
+      const nowDetected = vpnInfo.detected || exitForeign;
+      const exitChanged = exitForeign && exitInfo.countryCode !== rt.vpnExitCountry;
+      if (nowDetected !== rt.vpnDetected || exitChanged) {
+        console.log("[ASG] VPN state change:", {
+          before: { detected: rt.vpnDetected, country: rt.vpnExitCountry },
+          after: { detected: nowDetected, country: exitForeign ? exitInfo.countryCode : null }
+        });
         await applyAll(settings, "vpn-change");
-      } else if (vpnInfo.detected && rt.vpnAdapterActive) {
-        const exitInfo = await probeVPNExitCountry(false);
-        if (exitInfo && exitInfo.countryCode && exitInfo.countryCode !== rt.vpnExitCountry) {
-          console.log("[ASG] VPN exit country changed:", rt.vpnExitCountry, "->", exitInfo.countryCode);
-          await applyAll(settings, "vpn-exit-change");
-        }
       }
     }
     // Reschedule
@@ -3694,28 +3867,33 @@ async function noteProxyFailure() {
   if (now - lastProxyFailureAt < 3000) return;
   lastProxyFailureAt = now;
 
-  const settings = await getSettings();
-  if (!settings.enabled) return;
-  // Tunnel paused: a proxy error belongs to the OS/another extension, not to a
-  // route this extension is enforcing. Do not count it and do not block.
-  if (settings.tunnel?.enabled === false) return;
-  const adv = settings.advanced || {};
-  const killSwitch = settings.tunnel?.killSwitch !== false || adv.zeroLeakMode === true;
-  if (!killSwitch) return;
+  // Serialised with applyAll/probeCycle so a failure counted here cannot be
+  // clobbered by a stale snapshot an in-flight applyAll took before it landed.
+  return withStateLock(async () => {
+    const settings = await getSettings();
+    if (!settings.enabled) return;
+    // Tunnel paused: a proxy error belongs to the OS/another extension, not to a
+    // route this extension is enforcing. Do not count it and do not block.
+    if (settings.tunnel?.enabled === false) return;
+    const adv = settings.advanced || {};
+    const killSwitch = settings.tunnel?.killSwitch !== false || adv.zeroLeakMode === true;
+    if (!killSwitch) return;
 
-  const proxy = settings.proxy || {};
-  const rt = await getRuntime();
-  if (!(rt.vpnAdapterActive || proxyConfigValid(proxy))) return;
+    const rt = await getRuntime();
+    // Only a route the user actually means to protect. proxyConfigValid alone
+    // would count the shape-valid default 10808 and seal a browser with no VPN.
+    if (!tunnelIntent(settings, rt)) return;
 
-  const failTolerance = adv.strictMode === true ? 1 : (settings.tunnel?.failTolerance || 2);
-  rt.failCount = (rt.failCount || 0) + 1;
-  rt.lastProbeError = "proxy-error";
-  if (rt.failCount >= failTolerance) {
-    rt.tunnelState = "down";
-    console.warn("[ASG] Proxy failure seen on a document - sealing the tunnel");
-    await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
-  }
-  await setRuntime(rt);
+    const failTolerance = adv.strictMode === true ? 1 : (settings.tunnel?.failTolerance || 2);
+    rt.failCount = (rt.failCount || 0) + 1;
+    rt.lastProbeError = "proxy-error";
+    if (rt.failCount >= failTolerance) {
+      rt.tunnelState = "down";
+      console.warn("[ASG] Proxy failure seen on a document - sealing the tunnel");
+      await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+    }
+    await setRuntime(rt);
+  });
 }
 
 if (chrome.webRequest && chrome.webRequest.onErrorOccurred &&
@@ -3738,34 +3916,38 @@ if (chrome.webRequest && chrome.webRequest.onErrorOccurred &&
 // block goes up on the spot. The block rule is evaluated by DNR, not by the
 // PAC, so it still stops the request that the PAC just sent DIRECT.
 async function sealNow(reason) {
-  const settings = await getSettings();
-  if (!settings.enabled) return;
-  if (settings.tunnel?.enabled === false) {
-    // Tunnel explicitly paused: onProxyError is a profile-wide event and may be
-    // the OS/another extension, not our PAC. Never arm the block here, and
-    // clear any stale block so "paused" really means unblocked.
-    await setBlock(false, settings.bypass, compatSitesFor(settings.spoof));
-    return;
-  }
-  // onProxyError can fire for a profile-wide reason that has nothing to do with
-  // our PAC (another extension, the OS). Count it like a probe failure instead
-  // of sealing on the very first event, so a one-off does not drop the whole
-  // browser. The mandatory PAC still fails closed on its own in the meantime.
-  const now = Date.now();
-  if (now - lastSealAt < 3000) return;
-  lastSealAt = now;
-  const adv = settings.advanced || {};
-  const rt = await getRuntime();
-  // A never-proven route (no proxy configured) has nothing to seal.
-  if (!(rt.vpnAdapterActive || proxyConfigValid(settings.proxy))) return;
-  const failTolerance = adv.strictMode === true ? 1 : (settings.tunnel?.failTolerance || 2);
-  rt.failCount = (rt.failCount || 0) + 1;
-  rt.lastProbeError = reason;
-  if (rt.failCount >= failTolerance) {
-    rt.tunnelState = "down";
-    await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
-  }
-  await setRuntime(rt);
+  // Serialised with applyAll/probeCycle (see noteProxyFailure).
+  return withStateLock(async () => {
+    const settings = await getSettings();
+    if (!settings.enabled) return;
+    if (settings.tunnel?.enabled === false) {
+      // Tunnel explicitly paused: onProxyError is a profile-wide event and may be
+      // the OS/another extension, not our PAC. Never arm the block here, and
+      // clear any stale block so "paused" really means unblocked.
+      await setBlock(false, settings.bypass, compatSitesFor(settings.spoof));
+      return;
+    }
+    // onProxyError can fire for a profile-wide reason that has nothing to do with
+    // our PAC (another extension, the OS). Count it like a probe failure instead
+    // of sealing on the very first event, so a one-off does not drop the whole
+    // browser. The mandatory PAC still fails closed on its own in the meantime.
+    const now = Date.now();
+    if (now - lastSealAt < 3000) return;
+    lastSealAt = now;
+    const adv = settings.advanced || {};
+    const rt = await getRuntime();
+    // A never-proven route has nothing to seal. tunnelIntent excludes the bare,
+    // shape-valid default proxy and the idle system route.
+    if (!tunnelIntent(settings, rt)) return;
+    const failTolerance = adv.strictMode === true ? 1 : (settings.tunnel?.failTolerance || 2);
+    rt.failCount = (rt.failCount || 0) + 1;
+    rt.lastProbeError = reason;
+    if (rt.failCount >= failTolerance) {
+      rt.tunnelState = "down";
+      await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+    }
+    await setRuntime(rt);
+  });
 }
 
 if (chrome.proxy && chrome.proxy.onProxyError &&
@@ -4038,6 +4220,10 @@ function __hooks() {
     blockExemptDomains,
     detectSystemVPN,
     probeVPNExitCountry,
+    desiredRouteKind,
+    proxyIsRoute,
+    tunnelIntent,
+    isRealCountryCode,
     scheduleProbe,
     scheduleVPNCheck,
     computeSiteCfg,
