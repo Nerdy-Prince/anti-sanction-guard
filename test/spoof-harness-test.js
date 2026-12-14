@@ -894,6 +894,17 @@ async function main() {
     ok(ws2.screen.width === 2560 && ws2.screen.height === 1440,
       "a larger profile screen is honoured verbatim");
 
+    // HiDPI coherence: on a DPR-2 host the reported panel must be a size that
+    // actually exists beside devicePixelRatio (a 1920-CSS-px screen at DPR 2 is
+    // a 3840-px panel). devicePixelRatio itself stays native.
+    const whd = makeWorld();
+    Object.defineProperty(whd.window, "devicePixelRatio", { configurable: true, get() { return 2; } });
+    whd.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, {
+      screenResolutionSpoof: true, screenWidth: 1920, screenHeight: 1080
+    }));
+    ok(whd.screen.width >= 3840,
+      "on a DPR-2 host the reported panel is scaled to real pixels (" + whd.screen.width + ")");
+
     // A viewport that GROWS after install (maximized / ultrawide) must still be
     // covered: the floor is live, so innerWidth can never exceed screen.width.
     const ws3 = makeWorld();
