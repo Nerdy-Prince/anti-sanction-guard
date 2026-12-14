@@ -3,7 +3,53 @@
 A **Manifest V3 Chrome extension** that runs a **SOCKS5 / SOCKS4 / HTTP / HTTPS** proxy across the whole browser with a **fail-closed kill-switch**, auto-detects the **exit country / city / coordinates**, aligns **timezone, language and geolocation** with the exit node, blocks WebRTC/DNS/Canvas/WebGL/AudioContext leaks, adds **per-install fingerprint noise**, reports an **exit-node quality check** (registered country, registry name, owner), and keeps **Iranian domains always DIRECT**.
 
 > Built by **[@Nerdy-Prince](https://github.com/Nerdy-Prince)** — Nerdy Prince security architecture and visual identity.
-> **Version 3.4.0** · MIT licensed · no telemetry, no remote calls beyond the public probe/geo endpoints listed below.
+> **Version 3.5.0** · MIT licensed · no telemetry, no remote calls beyond the public probe/geo endpoints listed below.
+
+### Highlights of v3.5 — maximum strict-site compatibility, zero coherent tells
+
+A full audit-driven hardening pass (two independent fingerprint + routing audits)
+that closes every cross-view contradiction a Cloudflare / Reddit / Google bot
+check or a FingerprintJS / CreepJS probe could diff. The whole point: the browser
+looks like ONE real machine in a real place, so the only thing left that can give
+you away is the exit IP itself.
+
+- **Kill-switch can no longer seal its own recovery probes.** The DNR allow rule
+  now covers every host the engine actually probes (`api.ip.sb`, `api.country.is`
+  and all five RDAP registries), not just the two oldest providers. A block that
+  blocks the request that would prove the tunnel healthy is now impossible.
+- **A geo-provider outage is no longer mistaken for a dead tunnel.** With a
+  mandatory PAC every request only leaves through the tunnel, so an HTTP reply
+  (even a 429/5xx) proves the route is ALIVE. Such a cycle is a no-op instead of
+  arming the block - so the `ERR_BLOCKED_BY_CLIENT` that read like a failed bot
+  challenge on Cloudflare/Reddit no longer appears on a healthy tunnel.
+- **A confirmed real-IP leak seals on the FIRST detection** (no `failTolerance`
+  grace), so the real address is never exposed for a whole probe interval.
+- **LAN / intranet hosts stay reachable when the block is armed.** The PAC sends
+  loopback/RFC1918/link-local/plain names DIRECT; the kill-switch now agrees
+  (regex-scoped allow rules), so a router admin page is not sealed. IPv6
+  private/ULA/IPv4-mapped ranges are treated like their IPv4 counterparts.
+- **`https` proxy scheme emits the PAC `HTTPS` keyword**, not plaintext `PROXY`.
+- **No more per-30s DNR churn.** Accept-Language and User-Agent rules are
+  idempotent, like the block and the PAC already were.
+- **WebRTC is coherent end-to-end.** A fabricated candidate carrying the public
+  exit IP is relabeled `srflx` (a public IP under `typ host` is an impossible ICE
+  combination) and carries `raddr`/`rport`; the `icecandidate` event is a real
+  `RTCPeerConnectionIceEvent`; `getStats` relabels `host`→`srflx` to match the SDP.
+- **WebGPU agrees with WebGL.** `GPUAdapterInfo` vendor/architecture/device/
+  description are derived from the same family renderer, closing the newest
+  cross-API GPU contradiction (Chrome 116+).
+- **The config channel leaves no string-named window property.** The one-shot
+  bootstrap slot is Symbol-keyed, so `Object.getOwnPropertyNames(window)` never
+  reveals an extension-shaped name.
+- **Canvas/audio noise is content-aware.** A solid fill stays byte-exact and
+  silence stays silent (defeating the uniformity probe), while non-flat content
+  keeps its per-install perturbation. `OffscreenCanvas` is covered too.
+- **Live screen-geometry floor** and **realistic geolocation latency** - a window
+  that grows after load can no longer exceed the reported screen, and a fix no
+  longer resolves in an impossible sub-millisecond tick.
+- **Per-install GPU/hardware variation** - the renderer and core/memory tuple are
+  picked from a small family-consistent pool by the install id, so the country's
+  users no longer share one fingerprint.
 
 ### Highlights of v3.4 — works with *any* VPN, not just one
 
