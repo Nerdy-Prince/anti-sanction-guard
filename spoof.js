@@ -1604,7 +1604,17 @@
     applyAllSpoofs();
   }
 
-  const BOOT_SLOT = "__asgBootstrap";
+  // The one-shot config slot. It uses a SYMBOL key, not the string
+  // "__asgBootstrap": a string-named own property of `window` shows up verbatim
+  // in Object.getOwnPropertyNames(window), so any inline script at
+  // document_start could read the extension's fixed channel name and unmask the
+  // whole hook. `Symbol.for` keeps the key off getOwnPropertyNames (it is only
+  // reachable through getOwnPropertySymbols) while still letting the MAIN-world
+  // background injector address the same slot through the shared symbol
+  // registry. The getter returns undefined, so even a page that enumerates
+  // symbols reads nothing - and the slot is deleted synchronously the moment the
+  // real config arrives.
+  const BOOT_SLOT = Symbol.for("__asgBootstrap");
   let bootPending = true;
   try {
     const pre = Object.getOwnPropertyDescriptor(window, BOOT_SLOT);

@@ -192,8 +192,9 @@ function makeWorld(opts) {
     // background.js does (background.js:1588-1589). The old harness called
     // window.installSpoofs, a function spoof.js no longer exposes.
     if (type === "asg-cfg") {
-      const d = Object.getOwnPropertyDescriptor(window, "__asgBootstrap");
-      if (d && typeof d.set === "function") window.__asgBootstrap = detail;
+      const slot = Symbol.for("__asgBootstrap");
+      const d = Object.getOwnPropertyDescriptor(window, slot);
+      if (d && typeof d.set === "function") window[slot] = detail;
     }
   }
 
@@ -789,6 +790,27 @@ async function main() {
     const glSrc = ctxToString.call(
       w8.WebGLRenderingContext.prototype.getParameter);
     ok(glSrc.includes("[native code]"), "patched WebGL getParameter reports [native code]");
+  }
+
+  // ---- 7e. the config channel must leave NO string-named window property ----
+  // The one-shot slot is Symbol-keyed; a page running Object.getOwnPropertyNames
+  // (window) at document_start must never see an extension-shaped name.
+  console.log("bootstrap slot hidden");
+  {
+    const wb = makeWorld();
+    // Before any config is delivered the slot exists, but only under the symbol.
+    const names = Object.getOwnPropertyNames(wb.window);
+    ok(!names.includes("__asgBootstrap"),
+      "no string-named __asgBootstrap property on window (names: " + names.join(",") + ")");
+    const syms = Object.getOwnPropertySymbols(wb.window).map(String);
+    ok(syms.some((s) => s.includes("__asgBootstrap")),
+      "the slot is reachable only through getOwnPropertySymbols");
+    // And getOwnPropertyNames must stay clean AFTER the config is installed too.
+    wb.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG));
+    const names2 = Object.getOwnPropertyNames(wb.window);
+    ok(!names2.includes("__asgBootstrap"), "still no string-named slot after install");
+    ok(Object.getOwnPropertySymbols(wb.window).length === 0,
+      "the symbol slot is deleted synchronously once the config is installed");
   }
 
   // ---- 8. no Persian/region markers in page-facing source ----

@@ -2952,8 +2952,12 @@ async function broadcastSpoofConfig(profile, settings, measuredExit) {
               // Only ever write through the armed setter. A plain assignment on
               // a document without the slot would leave an own window property
               // with the whole config in it - worse than not spoofing at all.
-              const d = Object.getOwnPropertyDescriptor(window, "__asgBootstrap");
-              if (d && typeof d.set === "function") window.__asgBootstrap = cfg;
+              // The slot is Symbol-keyed so it never appears in
+              // Object.getOwnPropertyNames(window); Symbol.for reaches the same
+              // shared symbol the MAIN-world spoof.js registered.
+              const slot = Symbol.for("__asgBootstrap");
+              const d = Object.getOwnPropertyDescriptor(window, slot);
+              if (d && typeof d.set === "function") window[slot] = cfg;
             },
             args: [frameCfg],
             world: "MAIN"
@@ -4156,8 +4160,11 @@ async function injectContentScript(tabId, frameId = 0, frameUrl = null) {
     await chrome.scripting.executeScript({
       target: { tabId, frameIds: [frameId] },
       func: (cfg) => {
-        const d = Object.getOwnPropertyDescriptor(window, "__asgBootstrap");
-        if (d && typeof d.set === "function") window.__asgBootstrap = cfg;
+        // Symbol-keyed slot (see spoof.js): never visible to
+        // Object.getOwnPropertyNames(window).
+        const slot = Symbol.for("__asgBootstrap");
+        const d = Object.getOwnPropertyDescriptor(window, slot);
+        if (d && typeof d.set === "function") window[slot] = cfg;
       },
       args: [spoofCfg],
       world: "MAIN"
