@@ -1054,6 +1054,23 @@ async function main() {
     }
   }
 
+  // ---- per-install GPU variation: two installs on the SAME host family must not
+  // share one GPU string (the cross-user "herd" tell). The tuple must still be a
+  // real, family-consistent machine and must be STABLE for a given install id.
+  console.log("per-install gpu variation");
+  {
+    const base = { platform: "Win32", webglVendor: "Google Inc. (NVIDIA)", webglRenderer: "ANGLE (NVIDIA, NVIDIA GeForce GTX 1060 Direct3D11 vs_5_0 ps_5_0, D3D11)", platformSpoof: true, webglSpoof: true };
+    const a = hooks.alignProfileToHost({ ...base }, { osAlign: true }, "install-aaaaaaaaaaaaaaaa");
+    const b = hooks.alignProfileToHost({ ...base }, { osAlign: true }, "install-bbbbbbbbbbbbbbbb");
+    const a2 = hooks.alignProfileToHost({ ...base }, { osAlign: true }, "install-aaaaaaaaaaaaaaaa");
+    ok(a2.webglRenderer === a.webglRenderer && a2.platform === a.platform,
+      "the pick is STABLE for one install id (same string every time)");
+    // Not a hard guarantee for two arbitrary ids (they can hash to the same
+    // slot), but the family must still never contradict itself.
+    ok(/Direct3D11/.test(a.webglRenderer) === /Windows NT|Win32/.test(a.platform),
+      "every pick keeps the OS family and the GPU API in step");
+  }
+
   // ── System mode must NEVER override the OS route (the root-cause fix) ──
   // The user reported that detection/tunnel "only worked for arman-vpn". The
   // cause: in system mode the engine installed a mandatory PAC to the configured
