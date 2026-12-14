@@ -745,21 +745,44 @@
       const G = Geolocation.prototype;
       const wantsBlock = CFG.geoMode === "block" || CFG.geolocation === "block";
       const hasCoords = CFG.geoLat !== null && CFG.geoLng !== null && CFG.geoLat !== undefined;
-
+      // Real geolocation is never instantaneous: a fix resolves after a
+      // permission check plus a position provider round trip, i.e. tens to
+      // hundreds of ms. The old code used setTimeout(..., 0), so a page that
+      // timed getCurrentPosition() saw an impossible sub-millisecond reply - a
+      // one-line "this is spoofed" tell. The delay is deterministic per profile
+      // (not Math.random) so it is stable across loads, and it is short enough
+      // not to alter behaviour.
+      const GEO_DELAY_MS = 60 + Math.floor(Math.abs(dnoise(14)) * 180);   // 60-240 ms
       patchNative(G, "getCurrentPosition", function getCurrentPosition(success, error, options) {
         setTimeout(() => {
           if (wantsBlock || !hasCoords) { geoDenied(error); return; }
           if (success) success(geoPosition());
-        }, 0);
+        }, GEO_DELAY_MS);
       }, G.getCurrentPosition);
 
+      // watchPosition: emit a first fix on a real cadence and then keep ticking
+      // a stable position (a stationary device), instead of one silent fix.
+      // Pages that wait for a second update otherwise hang or flag the silence.
+      let watchSeq = 0;
+      const watchTimers = new Map();
       patchNative(G, "watchPosition", function watchPosition(success, error, options) {
-        if (wantsBlock || !hasCoords) { setTimeout(() => geoDenied(error), 0); return 1; }
-        // One fix and no drift: a stationary device is the common case, and a
-        // moving one is not something we can fake convincingly.
-        setTimeout(() => { if (success) success(geoPosition()); }, 0);
-        return 1;
+        const id = ++watchSeq;
+        if (wantsBlock || !hasCoords) { setTimeout(() => geoDenied(error), GEO_DELAY_MS); return id; }
+        setTimeout(() => { if (success) success(geoPosition()); }, GEO_DELAY_MS);
+        // A few follow-up ticks, then stop (real stationary watching is quiet).
+        let ticks = 0;
+        const iv = setInterval(() => {
+          if (++ticks > 3) { clearInterval(iv); watchTimers.delete(id); return; }
+          if (success) success(geoPosition());
+        }, 1500 + Math.floor(Math.abs(dnoise(15)) * 500));
+        watchTimers.set(id, iv);
+        return id;
       }, G.watchPosition);
+
+      patchNative(G, "clearWatch", function clearWatch(id) {
+        const iv = watchTimers.get(id);
+        if (iv) { clearInterval(iv); watchTimers.delete(id); }
+      }, G.clearWatch);
     }
 
     // --- 4. WEBRTC LEAK PREVENTION ---
@@ -1376,27 +1399,40 @@
       // anything at or above it is a safe spoof. (Real screen.width is not used
       // as the floor because down-sizing the reported screen is a common,
       // intentional anti-fingerprinting move and is not itself impossible.)
-      const innerW = (() => { try { return Number(window.innerWidth) || 0; } catch (e) { return 0; } })();
-      const innerH = (() => { try { return Number(window.innerHeight) || 0; } catch (e) { return 0; } })();
-      // outerWidth/Height can exceed the inner viewport (browser chrome), and a
-      // reported screen smaller than the window's outer box is the exact
-      // "impossible geometry" a checker computes from outerHeight vs screen.height.
-      // Floor on the larger of the two when the value is available.
-      const outerW = (() => { try { return Number(window.outerWidth) || 0; } catch (e) { return 0; } })();
-      const outerH = (() => { try { return Number(window.outerHeight) || 0; } catch (e) { return 0; } })();
-      const floorW = Math.max(innerW, outerW);
-      const floorH = Math.max(innerH, outerH);
-      const sw = (typeof CFG.screenWidth === "number" && CFG.screenWidth >= floorW) ? CFG.screenWidth
-        : (floorW || CFG.screenWidth);
-      const sh = (typeof CFG.screenHeight === "number" && CFG.screenHeight >= floorH) ? CFG.screenHeight
-        : (floorH || CFG.screenHeight);
-      const availH = (typeof CFG.screenAvailHeight === "number" && CFG.screenAvailHeight > 0 && CFG.screenAvailHeight <= sh)
-        ? CFG.screenAvailHeight
-        : sh;   // auto-hidden taskbar: Chrome reports availHeight === height
-      defGetter(S, "width", () => sw);
-      defGetter(S, "height", () => sh);
-      defGetter(S, "availWidth", () => sw);
-      defGetter(S, "availHeight", () => availH);
+      const innerW0 = (() => { try { return Number(window.innerWidth) || 0; } catch (e) { return 0; } })();
+      const innerH0 = (() => { try { return Number(window.innerHeight) || 0; } catch (e) { return 0; } })();
+      const outerW0 = (() => { try { return Number(window.outerWidth) || 0; } catch (e) { return 0; } })();
+      const outerH0 = (() => { try { return Number(window.outerHeight) || 0; } catch (e) { return 0; } })();
+      const baseW = (typeof CFG.screenWidth === "number" && CFG.screenWidth > 0) ? CFG.screenWidth : 1920;
+      const baseH = (typeof CFG.screenHeight === "number" && CFG.screenHeight > 0) ? CFG.screenHeight : 1080;
+      // The floor is evaluated LIVE and monotonically raised, not frozen at
+      // install. At document_start the viewport is frequently 0 (layout not
+      // committed), so a one-shot floor baked the profile's 1920x1080 and then a
+      // maximized / ultrawide window grew innerWidth past it -
+      // `innerWidth > screen.width`, an impossible geometry a checker computes in
+      // one line. The value only ever INCREASES (never flaps), so it stays
+      // constant in the normal case and only moves when a single-read
+      // impossibility would otherwise exist.
+      let liveW = Math.max(baseW, innerW0, outerW0);
+      let liveH = Math.max(baseH, innerH0, outerH0);
+      function readFloorW() {
+        let w = baseW;
+        try { w = Math.max(baseW, Number(window.innerWidth) || 0, Number(window.outerWidth) || 0); } catch (e) {}
+        if (w > liveW) liveW = w;
+        return liveW;
+      }
+      function readFloorH() {
+        let h = baseH;
+        try { h = Math.max(baseH, Number(window.innerHeight) || 0, Number(window.outerHeight) || 0); } catch (e) {}
+        if (h > liveH) liveH = h;
+        return liveH;
+      }
+      defGetter(S, "width", () => readFloorW());
+      defGetter(S, "height", () => readFloorH());
+      // availWidth tracks width; availHeight tracks height (the auto-hidden
+      // taskbar stance, coherent with availTop/availLeft pinned to 0).
+      defGetter(S, "availWidth", () => readFloorW());
+      defGetter(S, "availHeight", () => readFloorH());
       // availTop/availLeft MUST move with height/availHeight. They were left
       // native, so the real machine reported (e.g.) availTop=25 (a reserved
       // bar) while the spoof claimed availHeight === height - a reserved strip

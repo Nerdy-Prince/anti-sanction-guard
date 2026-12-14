@@ -432,17 +432,22 @@ async function main() {
   // geolocation -> exit coordinates
   await new Promise((r) => setTimeout(r, 80));
   let got = null;
+  let fixedAt = 0;
+  const t0 = Date.now();
   w.navigator.geolocation.getCurrentPosition(
-    (p) => { got = p; },
-    (e) => { got = { err: e }; }
+    (p) => { got = p; fixedAt = Date.now(); },
+    (e) => { got = { err: e }; fixedAt = Date.now(); }
   );
-  await new Promise((r) => setTimeout(r, 80));
+  await new Promise((r) => setTimeout(r, 400));
   ok(got && got.coords && Math.abs(got.coords.latitude - 55.7558) < 0.01,
     "geolocation reports exit latitude");
   ok(got && got.coords && Math.abs(got.coords.longitude - 37.6173) < 0.01,
     "geolocation reports exit longitude");
   ok(got && got.coords && typeof got.coords.accuracy === "number",
     "geolocation includes accuracy");
+  // A real fix is never instantaneous; a setTimeout(0) reply is an obvious tell.
+  ok(fixedAt - t0 >= 40 && fixedAt - t0 < 400,
+    "geolocation fix lands after a realistic delay (" + (fixedAt - t0) + " ms)");
 
   // ---- 3. invalid timezone must not crash; language still applies ----
   console.log("invalid tz robustness");
@@ -462,7 +467,7 @@ async function main() {
     w4.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, { geoMode: "block" }));
     let denied = null;
     w4.navigator.geolocation.getCurrentPosition(null, (e) => { denied = e; });
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 400));
     ok(denied && denied.code === 1, "block mode denies with PERMISSION_DENIED");
   }
 
@@ -860,6 +865,21 @@ async function main() {
     }));
     ok(ws2.screen.width === 2560 && ws2.screen.height === 1440,
       "a larger profile screen is honoured verbatim");
+
+    // A viewport that GROWS after install (maximized / ultrawide) must still be
+    // covered: the floor is live, so innerWidth can never exceed screen.width.
+    const ws3 = makeWorld();
+    ws3.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, {
+      screenResolutionSpoof: true, screenWidth: 1920, screenHeight: 1080
+    }));
+    ws3.window.innerWidth = 3440;   // ultrawide grew after document_start
+    ws3.window.innerHeight = 1440;
+    ok(ws3.screen.width >= ws3.window.innerWidth && ws3.screen.height >= ws3.window.innerHeight,
+      "live floor covers a viewport that grew after install (" + ws3.screen.width + "x" + ws3.screen.height +
+      " vs inner " + ws3.window.innerWidth + "x" + ws3.window.innerHeight + ")");
+    // ...but the value must NOT flap: reading twice at a steady viewport is stable.
+    const w1 = ws3.screen.width, w2 = ws3.screen.width;
+    ok(w1 === w2, "screen.width is stable across reads (no per-call jitter)");
   }
 
   // ---- 11. locale coherence: the numeric/date default locale must follow
