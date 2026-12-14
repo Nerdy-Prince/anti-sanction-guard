@@ -265,6 +265,18 @@ function makeWorld(opts) {
   ctxBridge.HTMLCanvasElement.prototype.toBlob = function (cb) { cb(null); };
   ctxBridge.__sourcePixels = source;
 
+  // OffscreenCanvas shim: a separate prototype chain from HTMLCanvasElement, as
+  // in Chrome, so the offscreen read surfaces must be patched independently.
+  function OCR2D() {}
+  OCR2D.prototype.getImageData = function () { return { data: ctxBridge.__sourcePixels.slice() }; };
+  OCR2D.prototype.putImageData = function () {};
+  OCR2D.prototype.drawImage = function () {};
+  ctxBridge.OffscreenCanvasRenderingContext2D = OCR2D;
+  function OffscreenCanvas(w, h) { this.width = w || 300; this.height = h || 150; }
+  OffscreenCanvas.prototype.getContext = function () { return new OCR2D(); };
+  OffscreenCanvas.prototype.convertToBlob = function () { return Promise.resolve({}); };
+  ctxBridge.OffscreenCanvas = OffscreenCanvas;
+
   // Element prototype shims (for clientRectsNoise)
   function Element() {}
   const rectProto = {
@@ -623,6 +635,22 @@ async function main() {
     let gradDiff = 0;
     for (let i = 0; i < outGrad.data.length; i++) if (outGrad.data[i] !== grad[i]) gradDiff++;
     ok(gradDiff > 0, "non-flat content is still perturbed (fingerprint preserved)");
+
+    // ---- 5c. OffscreenCanvas must be noised too ----
+    // A page that reads pixels through OffscreenCanvas used to get the RAW image
+    // (a completely separate prototype the HTMLCanvas patches never touched), so
+    // the offscreen hash agreed with a stock machine and unmasked the whole
+    // canvas spoof. The read path must now be perturbed the same way.
+    const w6f = makeWorld({ canvas: true });
+    w6f.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, { canvasNoise: true }));
+    const oc = new w6f.OffscreenCanvas(2, 2);
+    const ocx = oc.getContext("2d");
+    const ocOut = w6f.OffscreenCanvasRenderingContext2D.prototype.getImageData.call(ocx, 0, 0, 4, 2);
+    let ocDiff = 0;
+    for (let i = 0; i < ocOut.data.length; i++) {
+      if (ocOut.data[i] !== w6f.__sourcePixels[i]) ocDiff++;
+    }
+    ok(ocDiff > 0, "OffscreenCanvas getImageData is noised (diff=" + ocDiff + ") - the worker path is no longer a clean leak");
   }
 
   // ---- 7. WebGL prototype patch ----

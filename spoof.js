@@ -1215,6 +1215,58 @@
       patchNative(HTMLCanvasElement.prototype, "toBlob", function toBlob(callback, type, quality) {
         return withNoisyCopy(this, (c) => origToBlob.call(c, callback, type, quality));
       }, origToBlob);
+
+      // --- 5b. OFFSCREENCANVAS: the same read-path noise on the worker path ---
+      // Chrome also exposes a canvas identity through OffscreenCanvas, whose
+      // getImageData / convertToBlob are on a DIFFERENT prototype that the two
+      // patches above never touch. A fingerprinting script that reads an
+      // OffscreenCanvas therefore saw the raw pixels - no per-install noise at
+      // all - a clean cross-check to unmask the whole canvas spoof (the pixel
+      // hash agreed with a stock machine while the 2D canvas did not). Both
+      // methods are patched on the prototype, using the same keyed perturbation,
+      // so the offscreen identity moves with the main one.
+      if (typeof OffscreenCanvas !== "undefined" && OffscreenCanvas.prototype) {
+        const OC = OffscreenCanvas.prototype;
+        // Capture the true natives of the offscreen 2D context once, before any
+        // patch, so the noisy-copy path serialises through unmodified functions.
+        const OCR2D = (typeof OffscreenCanvasRenderingContext2D !== "undefined")
+          ? OffscreenCanvasRenderingContext2D.prototype : null;
+        const OC_NATIVE = {
+          getImageData: OCR2D && OCR2D.getImageData ? OCR2D.getImageData : null,
+          putImageData: OCR2D && OCR2D.putImageData ? OCR2D.putImageData : null
+        };
+        if (OC.getContext) {
+          if (OCR2D && OCR2D.getImageData) {
+            const origOCGetImageData = OCR2D.getImageData;
+            patchNative(OCR2D, "getImageData", function getImageData(sx, sy, sw, sh) {
+              const img = origOCGetImageData.call(this, sx, sy, sw, sh);
+              try { addCanvasNoise(img.data, sw | 0, sx | 0, sy | 0); } catch (e) {}
+              return img;
+            }, origOCGetImageData);
+          }
+        }
+        if (OC.convertToBlob) {
+          const origConvert = OC.convertToBlob;
+          patchNative(OC, "convertToBlob", function convertToBlob(options) {
+            const self = this;
+            if (!OC_NATIVE.getImageData || !OC_NATIVE.putImageData) {
+              return origConvert.call(self, options);
+            }
+            try {
+              const copy = new OffscreenCanvas(self.width, self.height);
+              const cx = copy.getContext("2d");
+              if (!cx) return origConvert.call(self, options);
+              cx.drawImage(self, 0, 0);
+              const img = OC_NATIVE.getImageData.call(cx, 0, 0, copy.width, copy.height);
+              addCanvasNoise(img.data, copy.width, 0, 0);
+              OC_NATIVE.putImageData.call(cx, img, 0, 0);
+              return origConvert.call(copy, options);
+            } catch (e) {
+              return origConvert.call(self, options);
+            }
+          }, origConvert);
+        }
+      }
     }
 
     // --- 6. WEBGL SPOOFING ---
