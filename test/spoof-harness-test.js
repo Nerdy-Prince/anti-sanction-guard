@@ -461,6 +461,19 @@ async function main() {
   ok(fixedAt - t0 >= 40 && fixedAt - t0 < 400,
     "geolocation fix lands after a realistic delay (" + (fixedAt - t0) + " ms)");
 
+  // A page that asks for { timeout: 0 } must not be made to wait - real Chrome
+  // honours the option, and ignoring it is a behavioural tell.
+  let quickAt = 0;
+  const tq = Date.now();
+  w.navigator.geolocation.getCurrentPosition(
+    () => { quickAt = Date.now(); },
+    () => { quickAt = Date.now(); },
+    { timeout: 0 }
+  );
+  await new Promise((r) => setTimeout(r, 60));
+  ok(quickAt && quickAt - tq < 60,
+    "{ timeout: 0 } resolves promptly, honouring the page's options (" + (quickAt - tq) + " ms)");
+
   // ---- 3. invalid timezone must not crash; language still applies ----
   console.log("invalid tz robustness");
   {
