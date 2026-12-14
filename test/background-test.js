@@ -366,6 +366,24 @@ async function main() {
   ok(getCheck("dns")?.ok, "check: remote DNS (socks5)");
   ok(getCheck("killSwitch")?.ok, "check: kill-switch armed but open");
 
+  // ---- 3c. campaign invariants: the probe allowlist must cover every host the
+  // engine actually probes, or an armed block can seal its own recovery. This is
+  // the regression guard for the v3.5 fix (the list used to omit api.ip.sb,
+  // api.country.is and all five RDAP registries).
+  console.log("campaign invariants");
+  {
+    const covered = hooks.PROBE_DOMAINS;
+    const must = ["ipapi.co", "ipwho.is", "api.ip.sb", "ipinfo.io", "ifconfig.me",
+      "api.ipify.org", "api.country.is", "rdap.arin.net", "rdap.db.ripe.net",
+      "rdap.apnic.net", "rdap.lacnic.net", "rdap.afrinic.net"];
+    const missing = must.filter((h) => covered.indexOf(h) === -1);
+    ok(missing.length === 0, "probe allowlist covers every probed host (missing: " + missing.join(",") + ")");
+    // The PAC scheme keyword for https must be HTTPS, never plaintext PROXY.
+    const pacHttps = hooks.buildPacScript(
+      { scheme: "https", host: "127.0.0.1", port: 8443 }, []);
+    ok(/HTTPS 127\.0\.0\.1:8443/.test(pacHttps), "https proxy emits the PAC HTTPS keyword");
+  }
+
   // ---- 4. proxy dies -> block ----
   fetchMode = "down";
   await hooks.probeCycle();
