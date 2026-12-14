@@ -1761,11 +1761,38 @@ let probeDiag = { responses: 0, httpErrors: 0, transportErrors: 0 };
 // nothing beyond the shared deadline. An Iranian answer wins outright: if any
 // endpoint sees the real address, nothing is being tunnelled and we must not
 // teach the profile a foreign country.
-async function probeExitEndpoints(timeoutMs = EXIT_PROBE_TIMEOUT_MS) {
+async function probeExitEndpoints(timeoutMs = EXIT_PROBE_TIMEOUT_MS, opts = {}) {
   probeDiag = { responses: 0, httpErrors: 0, transportErrors: 0 };
-  const results = (await Promise.all(EXIT_ENDPOINTS.map((ep) => fetchExitEndpoint(ep, timeoutMs)))).filter(Boolean);
-  const withCountry = results.filter((r) => r.countryCode);
-  const iran = withCountry.filter((r) => r.countryCode === "IR");
+  // Data-usage optimisation: the steady-state cycle (an already-proven tunnel)
+  // only needs to confirm "am I still foreign, and which country?", so it asks
+  // the top two rich providers first. Any disagreement, an Iranian answer, or a
+  // blank result falls through to the FULL endpoint set, so correctness is never
+  // traded for traffic - only the common, boring healthy path skips the rest.
+  const endpoints = (opts.quick && EXIT_ENDPOINTS.length > 2)
+    ? EXIT_ENDPOINTS.slice(0, 2)
+    : EXIT_ENDPOINTS;
+  const quick = !!opts.quick && endpoints.length < EXIT_ENDPOINTS.length;
+  let results, withCountry, iran;
+  const run = async (eps) => {
+    const r = (await Promise.all(eps.map((ep) => fetchExitEndpoint(ep, timeoutMs)))).filter(Boolean);
+    return r;
+  };
+  results = await run(endpoints);
+  withCountry = results.filter((r) => r.countryCode);
+  iran = withCountry.filter((r) => r.countryCode === "IR");
+  if (quick) {
+    // Need at least two agreeing non-IR answers to trust a quick pass (one
+    // provider can be stale/wrong). Anything else => full probe.
+    const nonIr = withCountry.filter((r) => r.countryCode !== "IR");
+    const agree = nonIr.length >= 2 && nonIr[0].countryCode === nonIr[1].countryCode;
+    if (iran.length || !agree) {
+      const full = await run(EXIT_ENDPOINTS);
+      // Merge (full includes the first two again; keep the richer set).
+      results = full;
+      withCountry = results.filter((r) => r.countryCode);
+      iran = withCountry.filter((r) => r.countryCode === "IR");
+    }
+  }
   // A single "IR" answer must not win: one provider that geolocated the exit
   // wrongly (or served a stale cache) could seal the whole browser. The leak is
   // only trusted when Iran is a STRICT MAJORITY of at least two respondents
@@ -3186,7 +3213,11 @@ async function probeCycleInner() {
       return;
     }
     const start = Date.now();
-    const exitInfo = await probeExitEndpoints();
+    // A tunnel already proven up only needs a confirmation, so a steady cycle can
+    // ask the top two providers instead of all seven (providerOutage/full
+    // fallback still applies). A warm-up cycle, or any failed/down state, asks
+    // everything.
+    const exitInfo = await probeExitEndpoints(EXIT_PROBE_TIMEOUT_MS, { quick: wasUp && rt.tunnelState === "up" });
     const latency = Date.now() - start;
     if (exitInfo && exitInfo.countryCode && exitInfo.countryCode !== "IR") {
       await recordSuccess(exitInfo, { latencyMs: latency });
