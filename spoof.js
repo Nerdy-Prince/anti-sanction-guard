@@ -1238,6 +1238,58 @@
       // browser hands back. The unmasked values come from getParameter above.
     }
 
+    // --- 6b. WEBGPU ADAPTER-INFO COHERENCE ---
+    // Chrome 116+ (the manifest's minimum) exposes navigator.gpu, and
+    // `adapter.info` reports the REAL vendor/architecture/device/description.
+    // With WebGL spoofed to a family renderer, leaving WebGPU native meant a
+    // page read the fake NVIDIA/Intel WebGL string beside a WebGPU adapter
+    // describing the host's true GPU - a hard cross-API contradiction, and the
+    // newest signal Cloudflare / FingerprintJS collect. The GPUAdapterInfo
+    // getters live on the prototype, so overriding them there keeps the object
+    // a genuine GPUAdapterInfo (no own properties, instanceof holds) while the
+    // family view is made consistent with WebGL. Only the informational fields
+    // are touched; nothing functional is altered, so 3D sites still work.
+    if (CFG.webglSpoof && CFG.webglVendor && CFG.webglRenderer &&
+        typeof GPUAdapterInfo !== "undefined" && GPUAdapterInfo.prototype) {
+      // Derive a family-consistent WebGPU tuple from the WebGL renderer string
+      // (the two APIs must name the SAME machine). Unknown families are left
+      // native rather than invented - an impossible combo is worse than none.
+      const glStr = String(CFG.webglVendor) + " " + String(CFG.webglRenderer);
+      const wgpuInfo = (() => {
+        if (/nvidia/i.test(glStr)) {
+          const pascal = /10[6-8]0/i.test(glStr);
+          const amp = /3[0-9]{3}/.test(glStr);
+          return {
+            vendor: "nvidia",
+            architecture: pascal ? "pascal" : (amp ? "ampere" : "turing"),
+            device: pascal ? "geforce-gtx-1060" : "geforce",
+            description: (String(CFG.webglRenderer).match(/NVIDIA [^,)]+/) || ["NVIDIA GeForce"])[0]
+          };
+        }
+        if (/apple|metal/i.test(glStr)) {
+          return { vendor: "apple", architecture: "applegpu_g13s", device: "apple-m1", description: "Apple M1" };
+        }
+        if (/intel|mesa/i.test(glStr)) {
+          return { vendor: "intel", architecture: "gen-12lp", device: "0x9a49", description: "Intel(R) Graphics (RPL-U)" };
+        }
+        if (/amd|radeon/i.test(glStr)) {
+          return { vendor: "amd", architecture: "rdna-2", device: "0x73ff", description: "AMD Radeon RX 6600" };
+        }
+        return null;
+      })();
+      if (wgpuInfo) {
+        const I = GPUAdapterInfo.prototype;
+        for (const key of ["vendor", "architecture", "device", "description"]) {
+          if (wgpuInfo[key] === undefined) continue;
+          // Only patch a getter the platform actually exposes (same rule the
+          // rest of this file follows: never invent a property Chrome lacks).
+          let exists = false;
+          try { exists = Object.getOwnPropertyDescriptor(I, key) !== undefined; } catch (e) {}
+          if (exists) { try { defGetter(I, key, () => wgpuInfo[key]); } catch (e) {} }
+        }
+      }
+    }
+
     // --- 7. AUDIOCONTEXT FINGERPRINT NOISE ---
     // Patched on the prototypes, not on the instances: the old code replaced
     // window.AudioContext with a wrapper and hung own functions off every

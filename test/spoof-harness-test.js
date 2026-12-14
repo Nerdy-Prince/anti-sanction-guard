@@ -213,6 +213,13 @@ function makeWorld(opts) {
   ctxBridge.WebGLRenderingContext = GL;
   ctxBridge.WebGL2RenderingContext = GL;
 
+  // WebGPU shim: GPUAdapterInfo with navigator-style prototype getters.
+  function GPUAdapterInfo() {}
+  for (const [k, v] of Object.entries({ vendor: "intel", architecture: "gen-0", device: "0x0", description: "Generic" })) {
+    Object.defineProperty(GPUAdapterInfo.prototype, k, { configurable: true, enumerable: true, get() { return v; } });
+  }
+  ctxBridge.GPUAdapterInfo = GPUAdapterInfo;
+
   // AudioContext shims
   function AudioContext() { this.state = "running"; this.sampleRate = 44100; this.destination = {}; this.createOscillator = () => ({ connect: () => {}, start: () => {}, stop: () => {} }); this.createGain = () => ({ connect: () => {} }); this.createAnalyser = () => ({ connect: () => {}, getFloatFrequencyData: () => {} }); this.close = () => Promise.resolve(); }
   AudioContext.prototype.resume = async () => {};
@@ -625,6 +632,30 @@ async function main() {
     ok(gl.getParameter(0x9245) === "Google Inc. (Intel)", "UNMASKED_VENDOR spoofed on prototype");
     ok(gl.getParameter(0x9246) === "ANGLE (Test Renderer)", "UNMASKED_RENDERER spoofed on prototype");
     ok(gl.getParameter(12345) === "native-12345", "other WebGL params pass through");
+  }
+
+  // ---- 7b. WebGPU adapter-info coherence (must name the SAME family as WebGL) ----
+  console.log("webgpu coherence");
+  {
+    const w7b = makeWorld({ webgl: true });
+    w7b.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, {
+      webglSpoof: true,
+      webglVendor: "Google Inc. (NVIDIA)",
+      webglRenderer: "ANGLE (NVIDIA, NVIDIA GeForce GTX 1060 Direct3D11 vs_5_0 ps_5_0, D3D11)"
+    }));
+    const info = Object.create(w7b.GPUAdapterInfo.prototype);
+    ok(info.vendor === "nvidia", "WebGPU vendor matches the WebGL family (got " + info.vendor + ")");
+    ok(info.architecture === "pascal", "WebGPU architecture derived from the WebGL renderer");
+    ok(/NVIDIA/.test(info.description), "WebGPU description names the same GPU as WebGL");
+    // The patch must be on the prototype, not as an own property of the instance.
+    ok(Object.getOwnPropertyNames(info).length === 0, "GPUAdapterInfo instance carries no own properties");
+    // A family we do not know must be left native, never invented.
+    const w7c = makeWorld({ webgl: true });
+    w7c.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, {
+      webglSpoof: true, webglVendor: "Google Inc. (Unknown)", webglRenderer: "ANGLE (Mystery Corp)"
+    }));
+    const info2 = Object.create(w7c.GPUAdapterInfo.prototype);
+    ok(info2.vendor === "intel", "unknown GPU family is left native (no invented combo)");
   }
 
   // ---- 7a. a configured screenOrientation must not abort later blocks ----
