@@ -498,6 +498,26 @@ function renderQuality(q) {
   } else if (risk) {
     row("No known-strict site is expected to challenge this exit", "OK", "pass");
   }
+
+  // 6. ACTIONABLE advice. The whole point of this panel is that once the
+  // fingerprint is coherent, the exit IP is the ONE remaining variable a site
+  // can judge you on - so the panel must say what to change, not just what it
+  // found. Each branch names the smallest effective change.
+  let advice, adviceCls;
+  if (bad || (q.flags && q.flags.hostnameNamesVpn)) {
+    advice = "Switch to an exit whose registry/PTR does not name a VPN or proxy.";
+    adviceCls = "fail";
+  } else if (q.flags && q.flags.datacenterOrg) {
+    advice = "Datacenter exit: use a residential/ISP exit if strict sites keep challenging.";
+    adviceCls = "warn";
+  } else if (q.registeredCountry && exitCountry && q.registeredCountry !== exitCountry) {
+    advice = "Registered and geolocated countries differ: pick an exit in the country it belongs to.";
+    adviceCls = "warn";
+  } else {
+    advice = "Exit matches its own record and location: nothing left to change.";
+    adviceCls = "pass";
+  }
+  row(advice, "NEXT STEP", adviceCls);
 }
 
 function runQualityCheck() {

@@ -90,6 +90,12 @@
 
   // ─── State ───
   let currentCfg = null;
+  // The last runtime snapshot (tunnel state / VPN status). Declared here because
+  // the storage-change handler assigns it; without a declaration, strict mode
+  // made every runtime write throw "currentRuntime is not defined" inside the
+  // listener (caught by the page-error harness), so the options page's status
+  // indicator silently stopped updating.
+  let currentRuntime = null;
   let fieldInstance = null;
   let ringInstance = null;
   // Level dial: the table ships from background.js so neither UI keeps a copy
