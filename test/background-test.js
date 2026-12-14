@@ -299,6 +299,13 @@ async function main() {
   ok(env.alarmCalls[env.alarmCalls.length - 1].info.periodInMinutes === 0.5,
     "a sub-30 s request is clamped to Chrome's 0.5 min floor, not written as a value Chrome ignores");
   ok(env.dynamicRules.some((r) => r.id === hooks.DNR_BLOCK_ID), "warm-up block armed before first probe");
+  // The armed block must not seal LAN / intranet hosts the PAC sends DIRECT.
+  const localAllows = env.dynamicRules.filter((r) => r.id >= 200 && r.id < 210 && r.action && r.action.type === "allow");
+  ok(localAllows.length >= 3,
+    "kill-switch arms positive allow rules for loopback/RFC1918/plain hosts (got " + localAllows.length + ")");
+  ok(localAllows.some((r) => /192\\.168/.test(r.condition.regexFilter)) &&
+     localAllows.some((r) => /127\\./.test(r.condition.regexFilter)),
+    "the local-allow regexes cover loopback and private IPv4");
   ok(env.getPolicy() === "disable_non_proxied_udp", "WebRTC policy applied");
   let rt = await hooks.getRuntime();
   ok(rt.realIp === REAL_IP, "real-IP baseline measured while direct");
