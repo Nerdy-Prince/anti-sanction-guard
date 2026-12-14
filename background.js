@@ -50,9 +50,20 @@ const DNR_UA_ID = 102;
 // as healthy again). A dedicated allow rule with a higher priority than the
 // block makes recovery independent of who the initiator is reported to be.
 const DNR_PROBE_ALLOW_ID = 103;
+// One source of truth for every host the extension's own measurements talk to:
+// the exit-IP/geo endpoints (EXIT_ENDPOINTS), the address->country lookup
+// (lookupCountryForIp), the RDAP registries (probeRegistry) and the company
+// lookup (probeCompany). The DNR allow rule below must list ALL of them: if a
+// probe host is missing from the allow list the armed block can catch the very
+// request that exists to prove the tunnel healthy again, and a probe to one of
+// the allowed providers can fail in that window - an unrecoverable-by-design
+// seal. (The old list omitted api.ip.sb, api.country.is and all five RDAP
+// hosts, which are exactly the fallbacks used when ipapi/ipwho rate-limit.)
 const PROBE_DOMAINS = [
-  "ipapi.co", "ipwho.is", "ipinfo.io", "ifconfig.me", "api.ipify.org",
-  "cloudflare.com", "www.cloudflare.com"
+  "ipapi.co", "ipwho.is", "api.ip.sb", "ipinfo.io", "ifconfig.me",
+  "api.ipify.org", "api.country.is",
+  "rdap.arin.net", "rdap.db.ripe.net", "rdap.apnic.net",
+  "rdap.lacnic.net", "rdap.afrinic.net"
 ];
 const PROBE_ALARM = "asg-probe";
 const VPN_CHECK_ALARM = "asg-vpn-check";
@@ -732,7 +743,7 @@ function buildPacScript(proxyCfg, bypassList, compatSites) {
   // unknown keyword with no argument, the entry is dropped, the proxy list ends
   // up empty and the request goes DIRECT - a silent leak, the opposite of the
   // fail-closed design. Verified empirically in test/pac-proxy-proof.mjs.
-  const PAC_KEYWORD = { socks5: "SOCKS5", socks4: "SOCKS4", socks: "SOCKS", http: "PROXY", https: "PROXY", quic: "QUIC" };
+  const PAC_KEYWORD = { socks5: "SOCKS5", socks4: "SOCKS4", socks: "SOCKS", http: "PROXY", https: "HTTPS", quic: "QUIC" };
   const keyword = PAC_KEYWORD[String(scheme || "").toLowerCase()] || "PROXY";
   const pacHost = String(host || "").indexOf(":") !== -1 && !/^\[.+\]$/.test(String(host))
     ? `[${host}]` : String(host);
@@ -1628,6 +1639,13 @@ async function fetchExitEndpoint(ep, timeoutMs = EXIT_PROBE_TIMEOUT_MS) {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const resp = await fetch(ep.url, { signal: controller.signal, cache: "no-store", credentials: "omit" });
+    // ANY HTTP response (ok or not) proves the configured route carried the
+    // request to a foreign server: with a mandatory PAC the request only leaves
+    // through the tunnel, so a 429/5xx from ipapi.co is evidence the tunnel is
+    // ALIVE, not that it is dead. Recorded so a provider-side outage cannot be
+    // mistaken for a tunnel failure (see probeExitEndpoints).
+    probeDiag.responses++;
+    if (resp && !resp.ok) probeDiag.httpErrors++;
     if (!resp.ok) return null;
     const parsed = ep.parse(await resp.json());
     const cc = (parsed.cc || "").toUpperCase() || null;
@@ -1643,17 +1661,29 @@ async function fetchExitEndpoint(ep, timeoutMs = EXIT_PROBE_TIMEOUT_MS) {
       source: ep.url
     };
   } catch (e) {
+    // fetch() rejects only for a transport-level failure (DNS, TLS, connection
+    // refused, or the shared deadline). It does NOT distinguish "the tunnel is
+    // dead" from "one provider host is unreachable", which is why the caller
+    // consults probeDiag.responses before calling a blank cycle a down tunnel.
+    probeDiag.transportErrors++;
     return null;
   } finally {
     clearTimeout(timer);
   }
 }
 
+// Per-probe-cycle diagnostics. Reset by probeExitEndpoints; every endpoint
+// fetch increments it. Used to tell a provider outage (some endpoint answered,
+// or every failure was HTTP-level) from a genuinely dead route (no endpoint
+// answered at all).
+let probeDiag = { responses: 0, httpErrors: 0, transportErrors: 0 };
+
 // All endpoints are queried in parallel, so a dead or blocked provider costs
 // nothing beyond the shared deadline. An Iranian answer wins outright: if any
 // endpoint sees the real address, nothing is being tunnelled and we must not
 // teach the profile a foreign country.
 async function probeExitEndpoints(timeoutMs = EXIT_PROBE_TIMEOUT_MS) {
+  probeDiag = { responses: 0, httpErrors: 0, transportErrors: 0 };
   const results = (await Promise.all(EXIT_ENDPOINTS.map((ep) => fetchExitEndpoint(ep, timeoutMs)))).filter(Boolean);
   const withCountry = results.filter((r) => r.countryCode);
   const iran = withCountry.filter((r) => r.countryCode === "IR");
@@ -3003,10 +3033,29 @@ async function probeCycleInner() {
   // One helper for every failure path, so failCount is updated identically and
   // the block decision cannot drift between the proxy and system branches.
   const recordFailure = async (reason, extra = {}) => {
+    // A provider-side outage is NOT tunnel evidence. With a mandatory PAC every
+    // request only leaves through the tunnel, so an HTTP response (even a
+    // 429/5xx) from ipapi/ipwho proves the route is ALIVE. Counting that as a
+    // failure armed the DNR block while the tunnel was healthy, and the next
+    // navigation to Cloudflare/Reddit returned ERR_BLOCKED_BY_CLIENT - visually
+    // identical to a failed bot challenge. Such a cycle is a no-op: keep the
+    // last-good state, do not arm, do not advance toward the seal.
+    if (extra.providerOutage) {
+      rt.lastProbeError = "provider-outage";
+      rt.providerOutageAt = Date.now();
+      await setRuntime(rt);
+      return;
+    }
     rt.failCount = (rt.failCount || 0) + 1;
     rt.lastProbeError = reason;
     Object.assign(rt, extra);
-    if (rt.failCount >= failTolerance && killSwitch && hasRoute) {
+    // A CONFIRMED real-IP exposure (the exit answered with the user's real
+    // Iranian address over a route that is supposed to be tunnelled) is not a
+    // transient miss: it must seal on the very first detection, regardless of
+    // failTolerance, or traffic keeps leaving on the real IP for one more probe
+    // interval while the popup still reads "up".
+    const immediate = extra.realIpLeak === true;
+    if ((immediate || rt.failCount >= failTolerance) && killSwitch && hasRoute) {
       rt.tunnelState = "down";
       await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
       await setRuntime(rt);
@@ -3059,15 +3108,17 @@ async function probeCycleInner() {
     }
     if (exitInfo && exitInfo.countryCode === "IR" && exitInfo.ip) {
       // Not-tunneled: the proxy answers but traffic still leaves from Iran. This
-      // is a real leak signal, so the block is armed at once regardless of
-      // tolerance. On a previously-proven tunnel the status stays "up" for the
-      // grace window instead of flapping to down; the block itself protects.
+      // is a confirmed real-IP leak, not a transient miss, so it seals on the
+      // FIRST detection regardless of failTolerance (see recordFailure's
+      // realIpLeak fast-path) and the status goes straight to down.
       console.warn("[ASG] Not-tunneled detected - exit is Iran");
       await recordFailure("not-tunneled", { realIpLeak: true, realIp: exitInfo.ip || rt.realIp });
       scheduleProbe(settings);
       return;
     }
-    await recordFailure("down");
+    // At least one endpoint answered over the wire but produced no country: a
+    // provider outage on a live tunnel, not a dead route. Do not seal.
+    await recordFailure("down", probeDiag.responses > 0 ? { providerOutage: true } : {});
     scheduleProbe(settings);
     return;
   }
@@ -3102,7 +3153,10 @@ async function probeCycleInner() {
   // VPN check reflects reality, then count the failure.
   rt.vpnAdapterActive = false;
   rt.vpnExitCountry = null;
-  await recordFailure("down");
+  // Same provider-vs-route distinction as the PAC branch: a foreign server
+  // answered, so the OS route is carrying traffic; a blank result is a provider
+  // outage, not a dead tunnel.
+  await recordFailure("down", probeDiag.responses > 0 ? { providerOutage: true } : {});
   scheduleProbe(settings);
 }
 
@@ -3256,6 +3310,12 @@ async function applyAcceptLanguage(lang, enabled = true) {
     // headerExemptDomains). Anything else - compat hosts included - is spoofed
     // in JS, so the header has to agree with it.
     const allExcludedDomains = headerExemptDomains();
+    // An identical rule is not re-written: each DNR update re-evaluates in-flight
+    // requests. Seeded from the serialized (lang + exemptions) payload so a
+    // settings or exemption change still rewrites it. Left null on wake, so the
+    // rule is re-asserted once per service-worker lifetime.
+    const alKey = enabled ? (lang + "|" + allExcludedDomains.join(",")) : null;
+    if (appliedAlRule !== null && appliedAlRule === alKey) return;
     await chrome.declarativeNetRequest.updateDynamicRules({
       addRules: enabled ? [{
         id: DNR_AL_ID,
@@ -3286,6 +3346,7 @@ async function applyAcceptLanguage(lang, enabled = true) {
       }] : [],
       removeRuleIds: [DNR_AL_ID]
     });
+    appliedAlRule = alKey;
   } catch (e) {
     console.error("[ASG] Accept-Language apply failed:", e);
   }
@@ -3318,7 +3379,9 @@ async function applyUserAgentHeader(profile, enabled = true) {
     const mayRewriteFamily = gpuSpoofed;
 
     if (!mayRewriteFamily || platformMatches || !realMajor || !enabled) {
+      if (appliedUaRule === null) return;   // nothing installed this lifetime
       await chrome.declarativeNetRequest.updateDynamicRules({ addRules: [], removeRuleIds: [DNR_UA_ID] });
+      appliedUaRule = null;
       return;
     }
     // Rewrite only the platform tokens of the real UA; the real Chrome version
@@ -3327,6 +3390,11 @@ async function applyUserAgentHeader(profile, enabled = true) {
       ? realUA.replace(/\([^)]*\)/, "(Windows NT 10.0; Win64; x64)")
       : realUA.replace(/\([^)]*\)/, "(Macintosh; Intel Mac OS X 10_15_7)");
     const allExcludedDomains = headerExemptDomains();
+    // An identical rule is not re-written: each DNR update re-evaluates in-flight
+    // requests (applyAll runs on every probe success, ~every 30 s). Seeded from
+    // the serialized (UA + platforms + exemptions) payload. Left null on wake.
+    const uaKey = [ua, wantWindows ? "Windows" : "macOS", allExcludedDomains.join(",")].join("|");
+    if (appliedUaRule !== null && appliedUaRule === uaKey) return;
     await chrome.declarativeNetRequest.updateDynamicRules({
       addRules: [{
         id: DNR_UA_ID,
@@ -3355,6 +3423,7 @@ async function applyUserAgentHeader(profile, enabled = true) {
       }],
       removeRuleIds: [DNR_UA_ID]
     });
+    appliedUaRule = uaKey;
   } catch (e) {
     console.error("[ASG] User-Agent header apply failed:", e);
   }
@@ -3837,6 +3906,15 @@ let appliedBlock = null;
 // what Chrome still holds.
 let appliedPacData = null;
 let appliedProxyMode = null;
+// The last Accept-Language / User-Agent header rule actually written. These two
+// rules used to be rewritten on EVERY apply (applyAll runs on each probe
+// success, ~every 30 s, plus at the top of each probe cycle). Each write is a
+// DNR update that re-evaluates in-flight requests, which reads as constant
+// reconfiguration - the same harm the PAC and block shadows exist to prevent.
+// They are pure optimisations (the header value is deterministic), so an
+// unchanged payload is a no-op.
+let appliedAlRule = null;
+let appliedUaRule = null;
 // Hydrate the PAC/proxy-mode shadow from session storage once per worker wake.
 // chrome.storage.session is in-memory and is cleared when the browser closes,
 // which is exactly when a fresh apply is due.

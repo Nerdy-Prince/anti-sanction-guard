@@ -245,7 +245,9 @@ function makeWorld(opts) {
   const source = new Uint8ClampedArray(4000);
   for (let i = 0; i < source.length; i++) source[i] = i % 251;
   function Ctx2D() {}
-  Ctx2D.prototype.getImageData = function () { return { data: source.slice() }; };
+  // Read through the shared buffer holder so a test can change the CONTENT
+  // (e.g. a solid fill) without re-wrapping the patched getImageData.
+  Ctx2D.prototype.getImageData = function () { return { data: ctxBridge.__sourcePixels.slice() }; };
   Ctx2D.prototype.putImageData = function () {};
   const ctx2dInstance = new Ctx2D();
   ctxBridge.CanvasRenderingContext2D = Ctx2D;
@@ -507,8 +509,9 @@ async function main() {
     }));
     const pc2 = new w5b.FakePC();
     const offer2 = await pc2.createOffer();
-    // Should replace leaking candidates with fabricated exit-node candidates
-    // The fabricated candidates keep "typ srflx" / "typ host" types but with exit IP
+    // Should replace leaking candidates with fabricated exit-node candidates.
+    // The fabricated candidates are RELABELED typ srflx (a public exit IP under
+    // typ host is an impossible ICE combination) and carry raddr/rport.
     ok(offer2.sdp.indexOf("185.220.101.42") !== -1, "createOffer contains fabricated exit-node IP");
     ok(offer2.sdp.indexOf("typ relay") !== -1, "createOffer keeps relay candidates");
     ok(offer2.sdp.indexOf("9c63a1f3-aaaa.local") !== -1, "createOffer keeps mDNS host candidate");
@@ -517,8 +520,15 @@ async function main() {
     // Check that the original srflx line is replaced (not present with srflx type and original IP)
     const origSrflxLine = offer2.sdp.split('\r\n').find(l => l.includes('198.51.100.7') && l.includes('typ srflx'));
     ok(!origSrflxLine, "createOffer strips original srflx candidate line");
-    // Should contain fabricated candidates with typ srflx/host and exit IP
+    // Should contain fabricated candidates with typ srflx and exit IP
     ok(offer2.sdp.match(/a=candidate:.* 185\.220\.101\.42 /) !== null, "fabricated candidate with exit IP present");
+    // NEW coherence: NO fabricated line may carry a typ host with the public IP
+    ok(!/185\.220\.101\.42 \d+ typ host/.test(offer2.sdp),
+      "no public exit IP is labeled typ host (impossible ICE combination)");
+    // NEW coherence: the fabricated srflx line carries raddr/rport
+    const fabSrflx = offer2.sdp.split('\r\n').find(l => l.includes('185.220.101.42') && l.includes('typ srflx'));
+    ok(fabSrflx && / raddr \S+ rport \d+/.test(fabSrflx),
+      "fabricated srflx candidate carries raddr/rport");
     await pc2.setLocalDescription(offer2);
     ok(pc2.localDescription && pc2.localDescription.sdp.indexOf("185.220.101.42") !== -1,
       "localDescription getter returns SDP with exit-node IP");
@@ -527,6 +537,7 @@ async function main() {
     const stats = await pc2.getStats();
     ok(stats instanceof Map, "getStats returns Map");
     ok(stats.get("c1").address === "185.220.101.42", "getStats host candidate redacted to exit IP");
+    ok(stats.get("c1").candidateType === "srflx", "getStats host candidate relabeled srflx (matches SDP view)");
     ok(stats.get("c2").address === "185.220.101.42", "getStats srflx candidate redacted to exit IP");
     ok(stats.get("c3").address === "9c63a1f3-aaaa.local", "getStats mDNS candidate kept");
     ok(stats.get("r1").address === "203.0.113.9", "getStats relay candidate kept");
@@ -575,6 +586,30 @@ async function main() {
       if (out3.data[i] !== out.data[i]) { profileDiffers = true; break; }
     }
     ok(profileDiffers, "canvas noise follows the profile (differs for a different geo)");
+
+    // ---- 6b. content-aware noise: a SOLID fill must stay solid ----
+    // CreepJS/FingerprintJS paint a uniform colour and assert every sample is
+    // identical; content-independent noise turns a perfect fill into scattered
+    // 127/129 and is the loudest "canvas hooked" tell there is.
+    const w6d = makeWorld({ canvas: true });
+    w6d.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, { canvasNoise: true }));
+    w6d.__sourcePixels.fill(128);
+    const outFlat = w6d.CanvasRenderingContext2D.prototype.getImageData.call({}, 0, 0, 4, 2);
+    let flatDiff = 0;
+    for (let i = 0; i < outFlat.data.length; i++) if (outFlat.data[i] !== 128) flatDiff++;
+    ok(flatDiff === 0, "solid-colour fill is NOT perturbed (flat regions stay byte-exact)");
+
+    // ...but a GRADIENT (real content) still receives noise, so the fingerprint
+    // is still per-install rather than a constant.
+    const w6e = makeWorld({ canvas: true });
+    w6e.__dispatch("asg-cfg", Object.assign({}, EXIT_CFG, { canvasNoise: true }));
+    const grad = new Uint8ClampedArray(w6e.__sourcePixels.length);
+    for (let i = 0; i < grad.length; i++) grad[i] = (i * 3) % 251;
+    w6e.__sourcePixels.set(grad);
+    const outGrad = w6e.CanvasRenderingContext2D.prototype.getImageData.call({}, 0, 0, 4, 2);
+    let gradDiff = 0;
+    for (let i = 0; i < outGrad.data.length; i++) if (outGrad.data[i] !== grad[i]) gradDiff++;
+    ok(gradDiff > 0, "non-flat content is still perturbed (fingerprint preserved)");
   }
 
   // ---- 7. WebGL prototype patch ----

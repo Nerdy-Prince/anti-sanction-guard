@@ -797,10 +797,9 @@
           const foundation = parts[0].indexOf(":") !== -1 ? parts[0].slice(parts[0].indexOf(":") + 1) : parts[0];
           const componentId = parts[1];
           const transport = parts[2];
-          const priority = parts[3];
           const port = parts[5];
-          // parts[6] = "typ", parts[7] = "srflx" or "host"
-          const typ = parts[7] === "srflx" ? "srflx" : "host";
+          const origTyp = parts[7] === "srflx" ? "srflx" : "host";
+          const origAddr = parts[4] || "";
 
           // Keep the original foundation: an ICE agent uses one foundation per
           // base/transport, so inventing a new number here contradicted every
@@ -808,7 +807,30 @@
           // Determinism also lets the value survive reloads unchanged.
           const newFoundation = foundation || "1";
 
-          return `a=candidate:${newFoundation} ${componentId} ${transport} ${priority} ${exitIp} ${port} typ ${typ} generation 0\r\n`;
+          // ICE type preference is part of the priority: host=126, srflx=100,
+          // relay=0. A `typ host` line is by definition a local/private address;
+          // putting the exit's PUBLIC IP under `typ host` produced an impossible
+          // combination no real ICE agent emits (and one a WebRTC checker flags
+          // instantly). A leaked raw-IP host candidate is therefore relabeled
+          // `srflx` (server-reflexive is exactly "a public address this host was
+          // seen as from outside"), and both the priority and the mandatory
+          // raddr/rport tokens are made consistent with that type.
+          let typ, priority;
+          if (origTyp === "srflx") {
+            typ = "srflx";
+            priority = parts[3];                       // native srflx priority
+          } else {
+            typ = "srflx";
+            // Standard srflx priority for local-preference 65535, component 1:
+            // (2^24)*100 + (2^8)*65535 + (256-1) = 1694498815, what Chrome emits.
+            priority = String(1694498815);
+          }
+          // srflx candidates always carry the base address and port. The real
+          // base is the (private) host address; use the wildcard the test SDP
+          // and several Chrome builds emit rather than exposing a LAN address.
+          const tail = typ === "srflx" ? " raddr 0.0.0.0 rport 0" : "";
+
+          return `a=candidate:${newFoundation} ${componentId} ${transport} ${priority} ${exitIp} ${port} typ ${typ}${tail} generation 0\r\n`;
         }
 
         // Filter SDP: replace leaking candidates with fabricated exit-node candidates
@@ -858,6 +880,11 @@
             const addr = report.address || report.ip || "";
             if (!addr || String(addr).endsWith(".local")) return;
             try {
+              // A public exit address under candidateType "host" is the same
+              // impossible combination the SDP filter fixes: relabel it srflx
+              // so the stats view matches the SDP view (both keep a coherent
+              // host={<private/mDNS>} / srflx={<public exit>} split).
+              if (report.candidateType === "host") report.candidateType = "srflx";
               if (report.address !== undefined) report.address = exitIp;
               if (report.ip !== undefined) report.ip = exitIp;
             } catch (e) {}
@@ -875,6 +902,23 @@
         // Object.getOwnPropertyNames(pc) to detect a hook. That instance layer
         // is gone; the wrapper now only constructs the native object, so the
         // RTCPeerConnection a page gets back has a pristine own-property shape.
+        // A fabricated icecandidate must be the SAME event interface Chrome
+        // emits: `new Event("icecandidate")` fails `ev instanceof
+        // RTCPeerConnectionIceEvent` and has the wrong prototype chain - a
+        // one-line check that unmasks a hooked WebRTC stack. Prefer the real
+        // constructor; fall back to Event only where it does not exist (jsdom /
+        // old browsers), so the harness still runs.
+        function makeIceCandidateEvent(candidate) {
+          try {
+            if (typeof RTCPeerConnectionIceEvent === "function") {
+              return new RTCPeerConnectionIceEvent("icecandidate", { candidate });
+            }
+          } catch (e) {}
+          const ev = new Event("icecandidate");
+          try { ev.candidate = candidate; } catch (e) {}
+          return ev;
+        }
+
         const WrappedRTCPeerConnection = function (...args) {
           return new origRTCPeerConnection(...args);
         };
@@ -962,9 +1006,7 @@
                               sdpMLineIndex: ev.candidate.sdpMLineIndex
                             };
                             const newCandidate = new RTCIceCandidate(candidateInit);
-                            const newEv = new Event("icecandidate");
-                            newEv.candidate = newCandidate;
-                            listener(newEv);
+                            listener(makeIceCandidateEvent(newCandidate));
                           } catch (e) {}
                         }
                       }
@@ -1022,9 +1064,7 @@
                               sdpMLineIndex: ev.candidate.sdpMLineIndex
                             };
                             const newCandidate = new RTCIceCandidate(candidateInit);
-                            const newEv = new Event("icecandidate");
-                            newEv.candidate = newCandidate;
-                            fn(newEv);
+                            fn(makeIceCandidateEvent(newCandidate));
                           } catch (e) {}
                         }
                       }
@@ -1082,12 +1122,34 @@
 
       // Sparse, ±1 perturbation of the colour channels, keyed by the absolute
       // pixel address so the same pixel always gets the same delta.
+      //
+      // CRITICAL: the perturbation must be CONTENT-AWARE. The old version keyed
+      // only on (x,y), so a page that legitimately painted a solid colour got
+      // scattered ±1 pixels back - i.e. "a solid fill stopped being solid", the
+      // exact uniformity probe CreepJS / FingerprintJS / many bot checks run to
+      // unmask naive anti-fingerprint noise. A candidate pixel is now perturbed
+      // only when its local neighbourhood is NOT flat: on a real gradient or
+      // edge ±1 is invisible and expected, while a uniform region is left
+      // byte-exact, so the probe sees a perfect fill.
       function addCanvasNoise(data, width, x0, y0) {
-        for (let i = 0, px = 0; i + 3 < data.length; i += 4, px++) {
-          const x = x0 + (px % width);
-          const y = y0 + ((px / width) | 0);
-          const key = mix32(x, y);
+        const npx = Math.floor(data.length / 4);
+        const rows = width > 0 ? Math.floor(npx / width) : 0;
+        for (let px = 0; px < npx; px++) {
+          const x = px % width;
+          const y = (px / width) | 0;
+          const key = mix32(x0 + x, y0 + y);
           if ((key & 7) !== 0) continue;          // ~12% of pixels
+          const i = px * 4;
+          const r = data[i];
+          // Flat-neighbourhood test on the R channel: if every in-bounds
+          // neighbour equals this pixel, the region is solid and must stay
+          // solid.
+          let neighbours = 0, same = 0;
+          if (x > 0) { neighbours++; if (data[i - 4] === r) same++; }
+          if (x < width - 1) { neighbours++; if (data[i + 4] === r) same++; }
+          if (y > 0) { neighbours++; if (data[i - width * 4] === r) same++; }
+          if (rows > 0 && y < rows - 1) { neighbours++; if (data[i + width * 4] === r) same++; }
+          if (neighbours > 0 && same === neighbours) continue;  // solid → leave exact
           const n = dnoise(key) < 0 ? -1 : 1;
           data[i] = clamp255(data[i] + n);
           data[i + 1] = clamp255(data[i + 1] + n);
@@ -1208,7 +1270,14 @@
             try {
               for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
                 const data = buffer.getChannelData(ch);
-                for (let i = 0; i < data.length; i++) data[i] += dnoise(i + 1) * 0.0001;
+                // Content-aware: perturb only NON-silent samples. Adding noise
+                // to an all-zero (silent) buffer made silence non-silent - the
+                // exact "is a silent render still silent?" probe that flags
+                // naive audio noise. A silent sample (|v| < epsilon) is left
+                // exactly 0; real signal samples get the tiny per-index delta.
+                for (let i = 0; i < data.length; i++) {
+                  if (Math.abs(data[i]) > 1e-6) data[i] += dnoise(i + 1) * 0.0001;
+                }
               }
             } catch (e) {}
             return buffer;
