@@ -53,17 +53,17 @@ const DNR_PROBE_ALLOW_ID = 103;
 // Private/intranet request shapes the PAC deliberately sends DIRECT
 // (loopback, RFC1918, link-local, plain single-label hostnames). DNR's
 // excludedRequestDomains cannot express an IP RANGE, so the kill-switch block
-// had no matching exemption and a request to a router admin page
-// (http://192.168.1.1) or a local name was BLOCKED while the armed block was up
-// - the PAC and the block silently disagreed. These are positive `allow` rules
-// (priority above the block) whose regexes mirror the PAC's DIRECT cases.
+// had no matching exemption and a request to a router admin page (a private
+// IP host) or a local single-label name was BLOCKED while the armed block was
+// up - the PAC and the block silently disagreed. These are positive `allow`
+// rules (priority above the block) whose regexes mirror the PAC's DIRECT cases.
 const DNR_LOCAL_ALLOW_ID_BASE = 200;
 const DNR_LOCAL_ALLOW_REGEXES = [
   // loopback + RFC1918 + link-local IPv4 literals, any port/creds/path
   "^https?://(?:10\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}|172\\.(?:1[6-9]|2[0-9]|3[01])\\.[0-9]{1,3}\\.[0-9]{1,3}|192\\.168\\.[0-9]{1,3}\\.[0-9]{1,3}|127\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}|169\\.254\\.[0-9]{1,3}\\.[0-9]{1,3})(?::[0-9]+)?(?:[/?#]|$)",
   // IPv6 loopback
   "^https?://\\[::1\\](?::[0-9]+)?(?:[/?#]|$)",
-  // plain single-label hostname (local intranet), e.g. http://router/
+  // plain single-label hostname (local intranet), e.g. a bare router name
   "^https?://[^./:?#]+(?::[0-9]+)?(?:[/?#]|$)"
 ];
 function localAllowRules() {
