@@ -1319,6 +1319,33 @@ async function main() {
     ok(rtQ.tunnelState === "up", "tunnel stays up on the quick pass");
   }
 
+  console.log("full provider set present (api.ip.sb + api.country.is) (NN cycle 6)");
+  {
+    // Pin Chrome's endpoint set: seven providers, with api.ip.sb third
+    // (most reliable - no rate-limit/403 from datacenter/Tor exits) and
+    // api.country.is as the address+country last resort. Mirror of the
+    // Firefox Part I fix (ff cycle 6), where both were genuinely missing.
+    // Order pin: a full probe must ask ip.sb BEFORE ipinfo (reliability
+    // rank), and country.is only as the last resort (after ipify).
+    const epHosts = [
+      "ipapi.co", "ipwho.is", "api.ip.sb", "ipinfo.io", "ifconfig.me", "api.ipify.org", "api.country.is"
+    ];
+    fetchMode = "up";
+    systemTunnelActive = true;
+    hostLog.length = 0;
+    await hooks.probeExitEndpoints();
+    const idx = (h) => hostLog.findIndex((u) => u.indexOf(h) !== -1);
+    for (const h of epHosts) {
+      ok(hostLog.some((u) => u.indexOf(h) !== -1), "provider " + h + " is asked on a full probe");
+    }
+    ok(idx("api.ip.sb") !== -1 && idx("api.ip.sb") < idx("ipinfo.io"),
+      "api.ip.sb is probed before ipinfo (reliability rank)");
+    ok(idx("api.country.is") !== -1 && idx("api.country.is") > idx("api.ipify.org"),
+      "api.country.is is the last resort, after ipify");
+    ok(idx("ipapi.co") !== -1 && idx("ipapi.co") < idx("ipwho.is"),
+      "ipapi.co leads the probe order");
+  }
+
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");
   if (failures) process.exit(1);
 }
