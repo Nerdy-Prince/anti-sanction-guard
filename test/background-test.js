@@ -174,7 +174,7 @@ function jsonResp(obj) {
 
 async function main() {
   const env = makeChrome();
-  let fetchMode = "up"; // up | down | leak
+  let fetchMode = "up"; // up | down | leak | outage
   // A real TUN/system-proxy carries traffic at the OS level regardless of the
   // chrome.proxy mode the extension sets. The fake network keys "tunneled" on
   // mode==="pac_script", so system-mode sections flip this to model a live OS
@@ -209,6 +209,10 @@ async function main() {
     }
 
     if (fetchMode === "down") throw new Error("net::ERR_PROXY_CONNECTION_FAILED");
+    // Provider outage: every endpoint ANSWERS (HTTP 429) but yields no
+    // country. The route demonstrably carried the request to a foreign
+    // server, so this must never seal a proven tunnel (NN cycle 3).
+    if (fetchMode === "outage") return { ok: false, status: 429, text: async () => "Too Many Requests", json: async () => ({}) };
     // Handle both ipwho.is and ipapi.co
     if (u.indexOf("ipwho.is") !== -1) {
       if (fetchMode === "leak") return jsonResp({ success: true, ip: REAL_IP });
@@ -1214,6 +1218,48 @@ async function main() {
     ok(hooks.isRealCountryCode("EU") === false && hooks.isRealCountryCode("") === false &&
       hooks.isRealCountryCode("DEU") === false && hooks.isRealCountryCode("d1") === false,
       "continent tokens, empty strings and non-2-letter values are rejected");
+  }
+
+  console.log("provider outage does not seal a proven tunnel (NN cycle 3)");
+  {
+    // Re-prove a system tunnel, then make every endpoint answer HTTP 429.
+    // A provider outage must be a no-op: no seal, no failCount, latched
+    // tunnel evidence preserved. A true transport failure must still seal.
+    env.store.settings = {
+      ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS)),
+      tunnel: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.tunnel)), mode: "system" }
+    };
+    await tick();
+    await new Promise((r) => setTimeout(r, 60));
+    systemTunnelActive = true;
+    fetchMode = "up";
+    await hooks.probeCycle();
+    await tick();
+    let rtO = await hooks.getRuntime();
+    ok(rtO.tunnelState === "up" && rtO.vpnDetected === true && rtO.vpnMethod === "exit-ip",
+      "setup: system tunnel proven up (exit-ip)");
+    fetchMode = "outage";
+    await hooks.probeCycle();
+    await hooks.probeCycle();
+    await tick();
+    rtO = await hooks.getRuntime();
+    ok(rtO.tunnelState === "up" && !env.dynamicRules.some((r) => r.id === hooks.DNR_BLOCK_ID),
+      "provider outage (HTTP 429 everywhere) does NOT seal a proven tunnel");
+    ok((rtO.failCount || 0) === 0 && rtO.lastProbeError === "provider-outage",
+      "outage is a no-op: failCount untouched, recorded as provider-outage");
+    ok(rtO.vpnDetected === true && rtO.vpnMethod === "exit-ip",
+      "outage preserves the tunnel identity (vpnDetected + exit-ip method)");
+
+    // True transport failure still seals after tolerance strikes.
+    fetchMode = "down";
+    await hooks.probeCycle();
+    await hooks.probeCycle();
+    await tick();
+    rtO = await hooks.getRuntime();
+    ok(env.dynamicRules.some((r) => r.id === hooks.DNR_BLOCK_ID) && rtO.tunnelState === "down",
+      "transport failure (no endpoint answers) still seals fail-closed");
+    fetchMode = "up";
+    systemTunnelActive = true;
   }
 
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");
