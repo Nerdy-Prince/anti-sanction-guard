@@ -11,6 +11,7 @@ const vm = require("vm");
 const SRC = path.join(__dirname, "..", "background.js");
 const REAL_IP = "198.51.100.1";
 const EXIT_IP = "203.0.113.9";
+const EXIT_IP6 = "2001:db8:85a3::8a2e:370:7334"; // RFC 5737 doc-range IPv6
 
 let failures = 0;
 let checks = 0;
@@ -175,7 +176,7 @@ function jsonResp(obj) {
 
 async function main() {
   const env = makeChrome();
-  let fetchMode = "up"; // up | down | leak | outage
+  let fetchMode = "up"; // up | down | leak | outage | ipv6
   const hostLog = []; // every fetch URL, for probe-count assertions (NN cycle 5)
   // A real TUN/system-proxy carries traffic at the OS level regardless of the
   // chrome.proxy mode the extension sets. The fake network keys "tunneled" on
@@ -220,7 +221,7 @@ async function main() {
     if (u.indexOf("ipwho.is") !== -1) {
       if (fetchMode === "leak") return jsonResp({ success: true, ip: REAL_IP });
       return jsonResp({
-        success: true, ip: EXIT_IP, country_code: "RU", country: "Russia",
+        success: true, ip: fetchMode === "ipv6" ? EXIT_IP6 : EXIT_IP, country_code: "RU", country: "Russia",
         city: "Moscow", latitude: 55.7558, longitude: 37.6173,
         timezone: { id: "Europe/Moscow" }, connection: { isp: "TestNet", asn: 64500 }
       });
@@ -228,7 +229,7 @@ async function main() {
     if (u.indexOf("ipapi.co") !== -1) {
       if (fetchMode === "leak") return jsonResp({ ip: REAL_IP, country_code: "IR", country: "Iran" });
       return jsonResp({
-        ip: EXIT_IP, country_code: "RU", country: "Russia", country_name: "Russia",
+        ip: fetchMode === "ipv6" ? EXIT_IP6 : EXIT_IP, country_code: "RU", country: "Russia", country_name: "Russia",
         city: "Moscow", latitude: 55.7558, longitude: 37.6173,
         timezone: "Europe/Moscow", org: "TestNet", isp: "TestNet", asn: "AS64500"
       });
@@ -1344,6 +1345,23 @@ async function main() {
       "api.country.is is the last resort, after ipify");
     ok(idx("ipapi.co") !== -1 && idx("ipapi.co") < idx("ipwho.is"),
       "ipapi.co leads the probe order");
+  }
+
+  console.log("exit IP family reporting (NN cycle 7)");
+  {
+    // Pin Chrome's ipFamily derivation: an IPv6 exit must report "IPv6"
+    // (the WebRTC SDP spoof builds its candidate from this), an IPv4 exit
+    // "IPv4". Mirror of the Firefox fix (ff dfb00ac), where the field was
+    // never set and every exit defaulted to IPv4.
+    fetchMode = "ipv6";
+    systemTunnelActive = true;
+    const exit6 = await hooks.probeExitEndpoints();
+    ok(exit6 && exit6.countryCode === "RU" && exit6.ipFamily === "IPv6",
+      "an IPv6 exit reports ipFamily IPv6");
+    fetchMode = "up";
+    const exit4 = await hooks.probeExitEndpoints();
+    ok(exit4 && exit4.countryCode === "RU" && exit4.ipFamily === "IPv4",
+      "an IPv4 exit reports ipFamily IPv4");
   }
 
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");
