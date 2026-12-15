@@ -1158,6 +1158,22 @@ async function main() {
     ok(env.getProxy().mode === "system",
       "the detection did NOT install a PAC (it still defers to the OS route)");
 
+    // The OS tunnel goes away (WireGuard disconnect, system-proxy off): the
+    // exit answers Iranian again. That is a confirmed real-IP leak and must
+    // CLEAR the latched tunnel evidence on the first cycle, so the kill-switch
+    // seals and the banner/checks stop claiming a protected system tunnel.
+    // (Before the fix, rt.vpnDetected stayed latched forever: the browser kept
+    // tunnelling intent - and the popup kept saying "ADAPTED" - over a route
+    // that was now delivering the real address.)
+    systemTunnelActive = false;
+    await hooks.probeCycle();
+    await tick();
+    const rt2 = await hooks.getRuntime();
+    ok(rt2.vpnDetected === false && rt2.vpnAdapterActive === false && !rt2.vpnMethod,
+      "a system tunnel that dies is un-latched on the first Iranian exit (no stale \"ADAPTED\")");
+    ok(rt2.lastProbeError === "not-tunneled" && env.dynamicRules.some((r) => r.id === hooks.DNR_BLOCK_ID),
+      "the kill-switch seals again when the OS route leaks the real address");
+
     // tunnelIntent: the bare default proxy is not intent; a detected system
     // tunnel is.
     ok(hooks.tunnelIntent({ tunnel: { mode: "system" }, proxy: hooks.DEFAULT_SETTINGS.proxy }, {}) === false,

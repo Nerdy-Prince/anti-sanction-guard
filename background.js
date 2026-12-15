@@ -3261,8 +3261,14 @@ async function probeCycleInner() {
   }
   if (exitInfo && exitInfo.countryCode === "IR" && exitInfo.ip) {
     // The OS route is delivering traffic, but from Iran: nothing is tunnelled.
+    // This is a confirmed real-IP leak: it must also CLEAR the latched system-
+    // tunnel evidence, or later cycles keep treating the (now local) route as a
+    // protected tunnel while traffic leaves on the real IP. recordFailure seals
+    // on the first detection (realIpLeak) and applyAll persists these clears.
     console.warn("[ASG] System route exit is Iran - not tunnelled");
     rt.vpnAdapterActive = false;
+    rt.vpnDetected = false;
+    rt.vpnMethod = null;
     await recordFailure("not-tunneled", { realIpLeak: true, realIp: exitInfo.ip || rt.realIp, vpnExitCountry: null });
     scheduleProbe(settings);
     return;
