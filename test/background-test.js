@@ -888,6 +888,25 @@ async function main() {
   const lvl8 = hooks.applyProtectionPreset(baseForLevel, 8);
   ok(lvl8.protection.level === 8 && lvl8.spoof.webglSpoof === true && lvl8.spoof.compatMode === false,
     "applying level 8 writes the toggles and closes the compat DIRECT hole");
+  // NN cycle 2: pin level 8 as the SAFEST COHERENT state - every leak hole
+  // closed (WebRTC masked, canvas/audio/WebGL/screen layers on, compat
+  // DIRECT hole shut, zero-leak kill-switch forced, non-proxied UDP
+  // blocked), while geolocation still rides the proxy and strictMode stays
+  // OFF so nothing breaks on strict sites: the state to recommend anywhere
+  // suspicion is unacceptable. Sharpened from the single-toggle assert
+  // above to the full invariant.
+  const compatOn8 = hooks.applyProtectionPreset(
+    { ...baseForLevel, spoof: { ...baseForLevel.spoof, compatMode: true } }, 8);
+  const lvl8Ok = lvl8.spoof.canvasNoise === true && lvl8.spoof.audioNoise === true &&
+    lvl8.spoof.webglSpoof === true && lvl8.spoof.screenResolutionSpoof === true &&
+    lvl8.webrtc.maskCandidates === true && lvl8.webrtc.spoofExit === true &&
+    lvl8.spoof.geolocation === "proxy" &&
+    lvl8.advanced.enforceProfileConsistency === true && lvl8.advanced.zeroLeakMode === true &&
+    lvl8.advanced.strictMode === false && lvl8.advanced.blockNonProxiedUDP === true &&
+    lvl8.tunnel.failTolerance === 2 && lvl8.tunnel.probeIntervalSec === 30 &&
+    compatOn8.spoof.compatMode === false;
+  ok(lvl8Ok,
+    "level 8 is the safest coherent state (all layers on, UDP blocked, geo proxied, no strict seal)");
   const lvl1 = hooks.applyProtectionPreset(baseForLevel, 1);
   ok(lvl1.protection.level === 1 && lvl1.spoof.canvasNoise === false && lvl1.webrtc.maskCandidates === false,
     "applying level 1 relaxes the layers that level owns");
