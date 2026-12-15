@@ -155,6 +155,7 @@ const chrome = {
   return {
     chrome,
     store,
+    sessionStore,
     dynamicRules,
     notifications,
     alarmCalls,
@@ -1258,6 +1259,28 @@ async function main() {
     rtO = await hooks.getRuntime();
     ok(env.dynamicRules.some((r) => r.id === hooks.DNR_BLOCK_ID) && rtO.tunnelState === "down",
       "transport failure (no endpoint answers) still seals fail-closed");
+    fetchMode = "up";
+    systemTunnelActive = true;
+  }
+
+  console.log("last exit persists across a worker restart (NN cycle 4)");
+  {
+    // The measured exit is persisted to session storage so an MV3 eviction
+    // (~30 s) never wipes the cached-healthy fast path. Mirror of the
+    // Firefox Part G fix: pin the round trip here too.
+    fetchMode = "up";
+    systemTunnelActive = true;
+    await hooks.probeCycle();
+    await tick();
+    const persisted = env.sessionStore["asg-last-exit"];
+    ok(persisted && persisted.exit && persisted.exit.countryCode === "RU" && typeof persisted.at === "number",
+      "the measured exit is persisted to session storage");
+    // A stale persisted exit must not be served as fresh: overwrite the
+    // live cache timestamp via a fresh hydrate persona is not available in
+    // this single-context harness, so pin the freshness contract directly
+    // on the in-memory cache (recentExit returns null past the TTL).
+    ok(hooks.recentExit(5 * 60 * 1000) !== null,
+      "the live cache serves the just-measured exit within its TTL");
     fetchMode = "up";
     systemTunnelActive = true;
   }

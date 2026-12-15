@@ -4453,7 +4453,9 @@ function __hooks() {
     applyProtectionPreset,
     hostOverrideFor,
     levelMatchesSettings,
-    protectionPayload
+    protectionPayload,
+    recentExit,
+    hydrateExitCache
   };
 }
 
