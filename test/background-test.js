@@ -176,7 +176,8 @@ function jsonResp(obj) {
 
 async function main() {
   const env = makeChrome();
-  let fetchMode = "up"; // up | down | leak | outage | ipv6
+  let fetchMode = "up"; // up | down | leak | outage | ipv6 | boguscc
+  let bogusCc = "T1"; // pseudo-code answered in boguscc mode (NN cycle 8)
   const hostLog = []; // every fetch URL, for probe-count assertions (NN cycle 5)
   // A real TUN/system-proxy carries traffic at the OS level regardless of the
   // chrome.proxy mode the extension sets. The fake network keys "tunneled" on
@@ -221,7 +222,7 @@ async function main() {
     if (u.indexOf("ipwho.is") !== -1) {
       if (fetchMode === "leak") return jsonResp({ success: true, ip: REAL_IP });
       return jsonResp({
-        success: true, ip: fetchMode === "ipv6" ? EXIT_IP6 : EXIT_IP, country_code: "RU", country: "Russia",
+        success: true, ip: fetchMode === "ipv6" ? EXIT_IP6 : EXIT_IP, country_code: fetchMode === "boguscc" ? bogusCc : "RU", country: "Russia",
         city: "Moscow", latitude: 55.7558, longitude: 37.6173,
         timezone: { id: "Europe/Moscow" }, connection: { isp: "TestNet", asn: 64500 }
       });
@@ -229,7 +230,7 @@ async function main() {
     if (u.indexOf("ipapi.co") !== -1) {
       if (fetchMode === "leak") return jsonResp({ ip: REAL_IP, country_code: "IR", country: "Iran" });
       return jsonResp({
-        ip: fetchMode === "ipv6" ? EXIT_IP6 : EXIT_IP, country_code: "RU", country: "Russia", country_name: "Russia",
+        ip: fetchMode === "ipv6" ? EXIT_IP6 : EXIT_IP, country_code: fetchMode === "boguscc" ? bogusCc : "RU", country: "Russia", country_name: "Russia",
         city: "Moscow", latitude: 55.7558, longitude: 37.6173,
         timezone: "Europe/Moscow", org: "TestNet", isp: "TestNet", asn: "AS64500"
       });
@@ -237,17 +238,26 @@ async function main() {
     if (u.indexOf("ipinfo.io") !== -1) {
       if (fetchMode === "leak") return jsonResp({ ip: REAL_IP, country: "IR" });
       return jsonResp({
-        ip: EXIT_IP, country: "RU", city: "Moscow", loc: "55.7558,37.6173",
+        ip: fetchMode === "ipv6" ? EXIT_IP6 : EXIT_IP, country: fetchMode === "boguscc" ? bogusCc : "RU", city: "Moscow", loc: "55.7558,37.6173",
         org: "TestNet AS64500", timezone: "Europe/Moscow"
       });
     }
     if (u.indexOf("ipify.org") !== -1) {
-      return jsonResp({ ip: fetchMode === "leak" ? REAL_IP : EXIT_IP });
+      return jsonResp({ ip: fetchMode === "ipv6" ? EXIT_IP6 : (fetchMode === "leak" ? REAL_IP : EXIT_IP) });
+    }
+    if (u.indexOf("api.ip.sb") !== -1) {
+      if (fetchMode === "boguscc") {
+        return jsonResp({ ip: EXIT_IP, country_code: bogusCc, country: "Nowhere", city: "Somewhere", latitude: 1.5, longitude: 2.5, timezone: "Europe/Moscow", isp: "TestNet", organization: "Test org" });
+      }
+      return jsonResp({
+        ip: fetchMode === "ipv6" ? EXIT_IP6 : EXIT_IP, country_code: "RU", country: "Russia", city: "Moscow", latitude: 55.7558, longitude: 37.6173,
+        timezone: "Europe/Moscow", isp: "TestNet", organization: "Test org"
+      });
     }
     if (u.indexOf("ifconfig.me") !== -1) {
       if (fetchMode === "leak") return jsonResp({ ip_addr: REAL_IP, country_code: "IR", city: "Tehran", isp: "Iran ISP", latitude: 35.6892, longitude: 51.3890 });
       return jsonResp({
-        ip_addr: EXIT_IP, country_code: "RU", city: "Moscow", isp: "TestNet", latitude: 55.7558, longitude: 37.6173
+        ip_addr: fetchMode === "ipv6" ? EXIT_IP6 : EXIT_IP, country_code: fetchMode === "boguscc" ? bogusCc : "RU", city: "Moscow", isp: "TestNet", latitude: 55.7558, longitude: 37.6173
       });
     }
     if (fetchMode === "leak") return textResp("ip=" + REAL_IP + "\nloc=IR\n");
@@ -1362,6 +1372,30 @@ async function main() {
     const exit4 = await hooks.probeExitEndpoints();
     ok(exit4 && exit4.countryCode === "RU" && exit4.ipFamily === "IPv4",
       "an IPv4 exit reports ipFamily IPv4");
+  }
+
+  console.log("bogus country codes rejected (NN cycle 8)");
+  {
+    // Pin Chrome's pseudo-code rejection: Tor (T1) and anycast/unknown
+    // (EU/A1/A2/XX/ZZ) answers must never be adopted as a country.
+    // Mirror of the Firefox fix (ff ce81fd4), which accepted them verbatim
+    // and could teach the profile a fake country.
+    systemTunnelActive = true;
+    fetchMode = "boguscc";
+    bogusCc = "T1";
+    const exitT1 = await hooks.probeExitEndpoints();
+    ok(!exitT1 || !exitT1.countryCode,
+      "a Tor T1 answer adopts no country");
+    bogusCc = "EU";
+    const exitEU = await hooks.probeExitEndpoints();
+    ok(!exitEU || !exitEU.countryCode,
+      "an anycast EU answer adopts no country");
+    // Control: a real answer beside the junk still wins. ip.sb is fixed to
+    // RU here by letting boguscc lapse for that one host.
+    fetchMode = "up";
+    const exitRU = await hooks.probeExitEndpoints();
+    ok(exitRU && exitRU.countryCode === "RU",
+      "a real RU answer is adopted normally");
   }
 
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");
