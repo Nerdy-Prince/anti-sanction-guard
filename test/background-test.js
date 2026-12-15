@@ -176,6 +176,7 @@ function jsonResp(obj) {
 async function main() {
   const env = makeChrome();
   let fetchMode = "up"; // up | down | leak | outage
+  const hostLog = []; // every fetch URL, for probe-count assertions (NN cycle 5)
   // A real TUN/system-proxy carries traffic at the OS level regardless of the
   // chrome.proxy mode the extension sets. The fake network keys "tunneled" on
   // mode==="pac_script", so system-mode sections flip this to model a live OS
@@ -183,6 +184,7 @@ async function main() {
   let systemTunnelActive = false;
 
   const fetchStub = async (url) => {
+    hostLog.push(String(url));
     const mode = env.getProxy() && env.getProxy().mode;
     const tunneled = mode === "pac_script" || (mode === "system" && systemTunnelActive);
     const u = String(url);
@@ -1283,6 +1285,38 @@ async function main() {
       "the live cache serves the just-measured exit within its TTL");
     fetchMode = "up";
     systemTunnelActive = true;
+  }
+
+  console.log("steady-state quick probe asks two providers (NN cycle 5)");
+  {
+    // On a proven PAC tunnel the steady-state cycle asks only the top two
+    // rich providers; any disagreement/blank falls through to the full set.
+    // Seed proxy mode and prove the tunnel first.
+    env.store.settings = {
+      ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS)),
+      tunnel: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.tunnel)), mode: "proxy" }
+    };
+    await tick();
+    await new Promise((r) => setTimeout(r, 60));
+    fetchMode = "up";
+    systemTunnelActive = false;
+    await hooks.applyAll();
+    await tick();
+    await hooks.probeCycle();
+    await tick();
+    let rtQ = await hooks.getRuntime();
+    ok(rtQ.tunnelState === "up", "setup: proxy tunnel proven up");
+    hostLog.length = 0;
+    await hooks.probeCycle();
+    await tick();
+    const topTwo = hostLog.filter((u) => u.indexOf("ipapi.co") !== -1 || u.indexOf("ipwho.is") !== -1).length;
+    const others = hostLog.filter((u) =>
+      u.indexOf("ipinfo.io") !== -1 || u.indexOf("ifconfig.me") !== -1 ||
+      u.indexOf("ipify.org") !== -1 || u.indexOf("ip.sb") !== -1 || u.indexOf("country.is") !== -1).length;
+    ok(topTwo === 2, "steady-state cycle asks the top two providers exactly once (got " + topTwo + ")");
+    ok(others === 0, "steady-state cycle skips the remaining endpoints on agreement (got " + others + ")");
+    rtQ = await hooks.getRuntime();
+    ok(rtQ.tunnelState === "up", "tunnel stays up on the quick pass");
   }
 
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");
