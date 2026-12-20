@@ -1,6 +1,10 @@
 # AntiSanction Guard v3
 
+![AntiSanction Guard v3 — popup main flow](docs/demo.gif)
+
 A **Manifest V3 Chrome extension** that runs a **SOCKS5 / SOCKS4 / HTTP / HTTPS** proxy across the whole browser with a **fail-closed kill-switch**, auto-detects the **exit country / city / coordinates**, aligns **timezone, language and geolocation** with the exit node, blocks WebRTC/DNS/Canvas/WebGL/AudioContext leaks, adds **per-install fingerprint noise**, reports an **exit-node quality check** (registered country, registry name, owner), and keeps **Iranian domains always DIRECT**.
+
+[▶ Watch the 10s main-flow clip (MP4)](docs/demo.mp4)
 
 > Built by **[@Nerdy-Prince](https://github.com/Nerdy-Prince)** — Nerdy Prince security architecture and visual identity.
 > **Version 3.5.0** · MIT licensed · no telemetry, no remote calls beyond the public probe/geo endpoints listed below.
