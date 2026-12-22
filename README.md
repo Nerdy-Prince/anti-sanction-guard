@@ -7,7 +7,7 @@ A **Manifest V3 Chrome extension** that runs a **SOCKS5 / SOCKS4 / HTTP / HTTPS*
 [▶ Watch the 10s main-flow clip (MP4)](docs/demo.mp4)
 
 > Built by **[@Nerdy-Prince](https://github.com/Nerdy-Prince)** — Nerdy Prince security architecture and visual identity.
-> **Version 3.5.0** · MIT licensed · no telemetry, no remote calls beyond the public probe/geo endpoints listed below.
+> **Version 3.5.0** · MITNC-1.0 (MIT + NO CLAUDE) licensed · no telemetry, no remote calls beyond the public probe/geo endpoints listed below.
 
 ### Highlights of v3.5 — maximum strict-site compatibility, zero coherent tells
 

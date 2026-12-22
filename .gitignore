@@ -23,3 +23,6 @@ test-output.txt
 Thumbs.db
 
 dist/
+
+# Local backup files
+*.bak-*
