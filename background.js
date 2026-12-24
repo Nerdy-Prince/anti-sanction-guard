@@ -1192,10 +1192,10 @@ const EXIT_PROBE_TIMEOUT_MS = 6000;
 const FAST_GEO_TIMEOUT_MS = 900;
 // A measured exit stays usable for this long. The probe alarm re-measures
 // every few seconds anyway; this only exists so a toggle or popup open
-// never has to wait for a network round trip. Kept short (2 min, down from
-// 10) because a user who switches server would otherwise see the previous
-// country's timezone/language on the page for up to the old TTL.
-const EXIT_CACHE_TTL_MS = 2 * 60 * 1000;
+// never has to wait for a network round trip. Kept short (30 s, down from
+// 2 min) because a user who switches server/IP would otherwise see the
+// previous exit IP/country/timezone on screen for up to the old TTL.
+const EXIT_CACHE_TTL_MS = 30 * 1000;
 
 // Interface names are the reliable VPN signal across platforms. On Windows
 // chrome.system.network reports the adapter's own name (there is NO `type`
@@ -1677,16 +1677,37 @@ function coherentExit(countryCode, answers) {
   const same = answers.filter((a) => a && a.countryCode === countryCode);
   const source = same.length ? same : answers.filter(Boolean);
   const pick = (key, acceptable) => agreedValue(source, key, acceptable);
-  const lat = source.map((a) => toFiniteOrNull(a.lat)).find((v) => v !== null) ?? null;
-  const lng = source.map((a) => toFiniteOrNull(a.lng)).find((v) => v !== null) ?? null;
+  // Use coordinates from the first same-country answer that has them; fall back
+  // to the averaged/agreed provider set only when no coordinates were returned.
+  const withCoords = source.filter((a) => toFiniteOrNull(a.lat) !== null && toFiniteOrNull(a.lng) !== null);
+  const lat = (withCoords[0] && toFiniteOrNull(withCoords[0].lat)) ?? null;
+  const lng = (withCoords[0] && toFiniteOrNull(withCoords[0].lng)) ?? null;
   const hasCoords = lat !== null && lng !== null && !(lat === 0 && lng === 0);
   const fb = geo.coordinates || {};
   const tz = pick("timezone", validTz);
+  // Pick the IP/family agreed by the most reporters inside the winning country.
+  // Providers can return different families on dual-stack exits (e.g. ipwho.is
+  // IPv6 vs ipinfo.io IPv4); taking the first answer flipped exitIp and
+  // ipFamily from one probe to the next, making the IP readout look stale.
+  let ipCandidates = source.map((a) => a && a.ip).filter(Boolean);
+  if (!ipCandidates.length) ipCandidates = answers.map((a) => a && a.ip).filter(Boolean);
+  const ipFamCounts = new Map();
+  for (const c of ipCandidates) {
+    const fam = ipFamilyOf(c);
+    ipFamCounts.set(fam, (ipFamCounts.get(fam) || 0) + 1);
+  }
+  let winFam = null, winFamN = 0;
+  for (const [f, n] of ipFamCounts) if (n > winFamN) { winFam = f; winFamN = n; }
+  const famCandidates = ipCandidates.filter((c) => ipFamilyOf(c) === winFam);
+  const ipCounts = new Map();
+  for (const c of famCandidates) ipCounts.set(c, (ipCounts.get(c) || 0) + 1);
+  let chosenIp = "", chosenIpN = 0;
+  for (const [c, n] of ipCounts) if (n > chosenIpN) { chosenIp = c; chosenIpN = n; }
   return {
     countryCode,
     country: pick("country") || geo.country || countryCode,
     city: pick("city") || (hasCoords ? "" : (geo.city || "")),
-    ip: pick("ip") || "",
+    ip: chosenIp || pick("ip") || "",
     isp: pick("isp") || "",
     lat: hasCoords ? lat : (fb.lat ? fb.lat : null),
     lng: hasCoords ? lng : (fb.lng ? fb.lng : null),
@@ -1694,7 +1715,7 @@ function coherentExit(countryCode, answers) {
     // The exit's address family, derived from the address itself (a ':' means
     // IPv6). WebRTC SDP spoofing builds the exit candidate from this; a
     // hard-coded "IPv4" made an IPv6 exit advertise the wrong family.
-    ipFamily: ipFamilyOf(pick("ip") || ""),
+    ipFamily: ipFamilyOf(chosenIp || pick("ip") || ""),
     source: (source[0] && source[0].source) || null,
     measuredAt: Date.now()
   };
@@ -2541,7 +2562,7 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
     vpnAdapterActive = rt.vpnAdapterActive === true;
     vpnInterface = rt.vpnInterface || null;
     vpnMethod = rt.vpnMethod || null;
-    vpnExitCountry = rt.vpnExitCountry || reusedExit.countryCode || null;
+    vpnExitCountry = reusedExit.countryCode || rt.vpnExitCountry || null;
     // Linux fix: `chrome.system.network.getNetworkInterfaces` is not usable by
     // an ordinary MV3 extension on Linux/Windows (the system.network permission
     // is allowlisted to platform apps), so the interface scan can NEVER see a
@@ -2732,10 +2753,12 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
         // proxy while requests are in flight, which looks like the connection
         // dropping and recovering for no reason.
         if (appliedProxyMode !== "pac_script" || appliedPacData !== pac) {
+          selfProxyWriteAt = Date.now();
           await chrome.proxy.settings.set({
             value: { mode: "pac_script", pacScript: { data: pac, mandatory: true } },
             scope: "regular"
           });
+          selfProxyWriteAt = Date.now();
           appliedProxyMode = "pac_script";
           appliedPacData = pac;
           persistAppliedProxy();
@@ -2789,7 +2812,9 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
           } catch (e) {}
         }
         if (needSystem) {
+          selfProxyWriteAt = Date.now();
           await chrome.proxy.settings.set({ value: { mode: "system" }, scope: "regular" });
+          selfProxyWriteAt = Date.now();
           appliedProxyMode = "system";
           appliedPacData = null;
           persistAppliedProxy();
@@ -3386,15 +3411,27 @@ function scheduleProbe(settings) {
 // fresher identity to the popup naturally.
 let geoRefreshChain = Promise.resolve();
 let lastGeoRefreshAt = 0;
-function scheduleGeoRefresh() {
+function scheduleGeoRefresh(force = false) {
   const now = Date.now();
-  if (now - lastGeoRefreshAt < 1500) return geoRefreshChain;
+  if (!force && now - lastGeoRefreshAt < 600) return geoRefreshChain;
   lastGeoRefreshAt = now;
   geoRefreshChain = geoRefreshChain.then(async () => {
     try {
       const settings = await getSettings();
-      const exit = await probeExitEndpoints(FAST_GEO_TIMEOUT_MS);
-      if (!exit || !exit.countryCode || exit.countryCode === "IR") return;
+      if (!settings.enabled || settings.tunnel?.enabled === false) return;
+      // Give the route a moment to settle after a VPN switch; use the full
+      // probe deadline so chained exits (home -> relay -> exit) still answer
+      // instead of hitting the 900 ms popup fast path and timing out.
+      lastActivityExitCheckAt = Date.now();
+      const exit = await probeExitEndpoints(Math.max(FAST_GEO_TIMEOUT_MS, 3000));
+      if (!exit || !exit.countryCode) return;
+      if (exit.countryCode === "IR") {
+        // The route now exits from Iran (VPN off/leaked). Do not keep showing
+        // the old foreign IP spec: run the full cycle so the kill-switch and
+        // runtime state update on the spot.
+        await probeCycle();
+        return;
+      }
       // A fresh measurement is passed to applyAll as the live exit: no extra
       // network round trip, no cached country, and the profile that gets
       // broadcast to pages is the one the popup will display.
@@ -3404,6 +3441,49 @@ function scheduleGeoRefresh() {
     }
   }, () => {});
   return geoRefreshChain;
+}
+
+// Event-driven quick exit check: a system TUN VPN switch (Arman, WireGuard…)
+// changes neither chrome.proxy nor fires any Chrome event, so the 30 s probe
+// alarm was the first chance to notice a new IP/country. Navigating, loading a
+// tab or switching tabs now triggers a throttled quick probe so the IP spec
+// updates within a second or two instead of up to half a minute later.
+let lastActivityExitCheckAt = 0;
+let activityExitChain = Promise.resolve();
+function exitSpecChanged(rt, exit) {
+  if (!rt || !exit) return false;
+  if (exit.countryCode && rt.exitCountry && exit.countryCode !== rt.exitCountry) return true;
+  if (exit.ip && rt.exitIp && exit.ip !== rt.exitIp) return true;
+  return false;
+}
+function refreshExitOnActivity() {
+  const now = Date.now();
+  if (now - lastActivityExitCheckAt < 1500) return activityExitChain;
+  lastActivityExitCheckAt = now;
+  activityExitChain = activityExitChain.then(async () => {
+    try {
+      const settings = await getSettings();
+      if (!settings.enabled || settings.tunnel?.enabled === false) return;
+      const rt = await getRuntime();
+      // A quick 2-provider probe is enough to spot a changed IP/country; if the
+      // two disagree or fail it falls back to the full endpoint set (see
+      // probeExitEndpoints), so a subtle switch cannot hide behind one provider.
+      const exit = await probeExitEndpoints(2500, { quick: true });
+      if (!exit || !exit.countryCode) return;
+      if (exit.countryCode === "IR") {
+        // Route now exits from Iran: let the full cycle seal/update state.
+        await probeCycle();
+        return;
+      }
+      const changed = exitSpecChanged(rt, exit);
+      if (changed || !rt.measuredExit) {
+        await applyAll(settings, "geo-probe", exit);
+      }
+    } catch (e) {
+      console.debug("[ASG] activity exit refresh failed:", e);
+    }
+  }, () => {});
+  return activityExitChain;
 }
 
 function scheduleVPNCheck(settings) {
@@ -3940,7 +4020,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // re-measurement runs after the response; when it lands it writes
           // runtime and the popup re-renders through storage.onChanged.
           sendResponse({ ok: true, runtime: rt, refreshing: true });
-          scheduleGeoRefresh();
+          scheduleGeoRefresh(true);
           break;
         }
         case "APPLY_NOW": {
@@ -4036,10 +4116,20 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
       // detection, never remove the behavioural one.
       invalidateVPNCache();
       const vpnInfo = await detectSystemVPN(true);
-      const exitInfo = await probeVPNExitCountry(false);
+      // Reuse the probe alarm's recent measurement when it is still fresh; the
+      // 30 s probe cycle is the primary detector, so the 1 min VPN check must
+      // not double the network traffic with a second full probe.
+      const recentMaxAge = Math.max(EXIT_CACHE_TTL_MS, (settings.tunnel?.probeIntervalSec || 30) * 1000);
+      const recent = recentExit(recentMaxAge);
+      const exitInfo = recent || (await probeVPNExitCountry(false));
       const exitForeign = !!(exitInfo && exitInfo.countryCode && exitInfo.countryCode !== "IR");
       const nowDetected = vpnInfo.detected || exitForeign;
-      const exitChanged = exitForeign && exitInfo.countryCode !== rt.vpnExitCountry;
+      // Also react to a same-country IP change (VPN server rotation) so the
+      // displayed exit IP is not stale until the next probe alarm.
+      const exitChanged = exitForeign && (
+        exitInfo.countryCode !== rt.vpnExitCountry ||
+        (exitInfo.countryCode !== rt.exitCountry) ||
+        (exitInfo.ip && rt.exitIp && exitInfo.ip !== rt.exitIp));
       if (nowDetected !== rt.vpnDetected || exitChanged) {
         console.log("[ASG] VPN state change:", {
           before: { detected: rt.vpnDetected, country: rt.vpnExitCountry },
@@ -4052,6 +4142,40 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     scheduleVPNCheck(settings);
   }
 });
+
+// ================================================================
+// PROXY CHANGE -> FAST EXIT RE-MEASURE
+// ================================================================
+// Switching the OS/VPN route (or another extension taking/leaving chrome.proxy)
+// emits proxy.settings.onChange. The 30 s probe alarm would otherwise leave the
+// stale exit IP / country on screen for up to half a minute. Coalesce through
+// scheduleGeoRefresh (600 ms debounce) so a switch is reflected within ~1-2 s.
+if (chrome.proxy && chrome.proxy.settings && chrome.proxy.settings.onChange &&
+    typeof chrome.proxy.settings.onChange.addListener === "function") {
+  try {
+    chrome.proxy.settings.onChange.addListener(async () => {
+      // Our own chrome.proxy.settings.set(...) calls fire this event too; skip
+      // them so a settings apply does not trigger an extra network probe.
+      if (Date.now() - selfProxyWriteAt < 1500) return;
+      try {
+        const settings = await getSettings();
+        if (!settings.enabled || settings.tunnel?.enabled === false) return;
+        if ((settings.tunnel?.mode || "system") === "system") {
+          // Another extension (e.g. ZoneBlade) took/released chrome.proxy.
+          // Re-assert mode:"system" so the OS Arman tunnel wins, then refresh.
+          const now = Date.now();
+          if (now - lastProxyReconcileAt > 2000) {
+            lastProxyReconcileAt = now;
+            await applyAll(settings, "vpn-change");
+          }
+        }
+        scheduleGeoRefresh();
+      } catch (e) {}
+    });
+  } catch (e) {
+    console.warn("[ASG] proxy.settings.onChange unavailable:", e);
+  }
+}
 
 // ================================================================
 // STORAGE CHANGES
@@ -4131,6 +4255,11 @@ function persistAppliedProxy() {
 // Debounce for proxy-config errors (see sealNow): one profile-wide event must
 // not seal the browser on its own.
 let lastSealAt = 0;
+// Timestamp of our own chrome.proxy.settings.set calls (so proxy.settings.onChange
+// can tell self-writes from a VPN/other-extension route change) and debounce for
+// re-asserting system mode when a foreign proxy change arrives.
+let selfProxyWriteAt = 0;
+let lastProxyReconcileAt = 0;
 
 async function noteProxyFailure() {
   const now = Date.now();
@@ -4374,6 +4503,10 @@ async function injectContentScript(tabId, frameId = 0, frameUrl = null) {
 
 chrome.webNavigation.onCommitted.addListener(async (details) => {
   if (!/^https?:/.test(details.url)) return;
+  // Top-level navigation: refresh exit spec if the VPN IP/country changed
+  // while the user was idle or after a server switch (TUN switches emit no
+  // chrome.proxy event). Throttled in refreshExitOnActivity.
+  if (details.frameId === 0) refreshExitOnActivity();
 
   // Sub-frames are configured too, not just the top document. The manifest arms
   // spoof.js in every frame, but a frame without a config stays unspoofed - an
@@ -4400,6 +4533,21 @@ async function injectIntoAllTabs() {
   } catch (e) {
     console.warn("[ASG] Bulk injection failed:", e);
   }
+}
+
+// Tab activation/focus: user is about to look at the popup or a page; refresh
+// the exit spec in the background if it changed (throttled, cheap quick probe).
+if (chrome.tabs && chrome.tabs.onActivated && typeof chrome.tabs.onActivated.addListener === "function") {
+  try {
+    chrome.tabs.onActivated.addListener(() => { refreshExitOnActivity(); });
+  } catch (e) {}
+}
+if (chrome.windows && chrome.windows.onFocusChanged && typeof chrome.windows.onFocusChanged.addListener === "function") {
+  try {
+    chrome.windows.onFocusChanged.addListener((winId) => {
+      if (winId !== chrome.windows.WINDOW_ID_NONE) refreshExitOnActivity();
+    });
+  } catch (e) {}
 }
 
 // ================================================================
@@ -4488,6 +4636,10 @@ function __hooks() {
     applyAll,
     probeCycle,
     probeExitEndpoints,
+    coherentExit,
+    agreedValue,
+    invalidateVPNCache,
+    scheduleGeoRefresh,
     buildChecks,
     setBlock,
     applyAcceptLanguage,
@@ -4521,7 +4673,10 @@ function __hooks() {
     levelMatchesSettings,
     protectionPayload,
     recentExit,
-    hydrateExitCache
+    hydrateExitCache,
+    EXIT_CACHE_TTL_MS,
+    exitSpecChanged,
+    refreshExitOnActivity
   };
 }
 

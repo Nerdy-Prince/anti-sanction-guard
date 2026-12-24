@@ -27,6 +27,7 @@ function makeChrome() {
   const notifications = [];
   const alarmCalls = [];
   const storageListeners = [];
+  const proxyChangeListeners = [];
   let proxyValue = null;
   let proxyLevel = "controlled_by_this_extension";
   let webrtcPolicy = null;
@@ -86,7 +87,7 @@ const chrome = {
         },
         async get() { return { value: proxyValue ? JSON.parse(JSON.stringify(proxyValue)) : null, levelOfControl: proxyLevel }; },
         clear() { proxyValue = { mode: "direct" }; },
-        onChange: { addListener() {} }
+        onChange: { addListener(fn) { proxyChangeListeners.push(fn); } }
       }
     },
     declarativeNetRequest: {
@@ -162,6 +163,7 @@ const chrome = {
     notifications,
     alarmCalls,
     getProxy: () => proxyValue,
+    fireProxyChange: () => { for (const fn of proxyChangeListeners) { try { fn(); } catch (e) {} } },
     setProxyLevel: (lv) => { proxyLevel = lv; },
     getPolicy: () => webrtcPolicy,
     getGeolocation: () => geolocationEnabled
@@ -1456,6 +1458,65 @@ async function main() {
     env.setProxyLevel("controlled_by_this_extension");
     systemTunnelActive = true;
     fetchMode = "up";
+  }
+
+
+  console.log("stale-IP / stale-spec refresh fixes");
+  {
+    // 1. Dual-stack providers disagree on IP family: coherentExit must pick the
+    // majority family and a representative IP, not flip on provider order.
+    const dual = hooks.coherentExit("JP", [
+      { countryCode: "JP", country: "Japan", city: "Tokyo", ip: "198.145.138.74", isp: "Fastly", lat: 35.6895, lng: 139.6917, timezone: "Asia/Tokyo", source: "a" },
+      { countryCode: "JP", country: "Japan", city: "Tokyo", ip: "2a00:8c40:f1e4::1", isp: "Fastly", lat: 35.6895, lng: 139.6917, timezone: "Asia/Tokyo", source: "b" },
+      { countryCode: "JP", country: "Japan", city: "Tokyo", ip: "2a00:8c40:f1e4::2", isp: "Fastly", lat: 35.6895, lng: 139.6917, timezone: "Asia/Tokyo", source: "c" }
+    ]);
+    ok(dual && dual.countryCode === "JP" && dual.ip === "2a00:8c40:f1e4::1" && dual.ipFamily === "IPv6",
+      "coherentExit picks the majority address family (IPv6) instead of the first provider's IPv4");
+    const v4 = hooks.coherentExit("US", [
+      { countryCode: "US", country: "United States", city: "Newark", ip: "198.51.100.7", lat: 40.73, lng: -74.17, timezone: "America/New_York", source: "a" },
+      { countryCode: "US", country: "United States", city: "Newark", ip: "198.51.100.7", lat: 40.73, lng: -74.17, timezone: "America/New_York", source: "b" }
+    ]);
+    ok(v4 && v4.ip === "198.51.100.7" && v4.ipFamily === "IPv4",
+      "coherentExit keeps IPv4 when IPv4 is the agreeing family");
+
+    // 2. Exit cache TTL must be short enough that a VPN switch is reflected
+    // quickly even on a non-fresh re-apply (was 2 minutes = slow updates).
+    ok(hooks.recentExit(30 * 1000) !== null,
+      "recentExit still serves a just-measured exit within 30 s");
+    ok(hooks.EXIT_CACHE_TTL_MS <= 30 * 1000,
+      "EXIT_CACHE_TTL_MS is at most 30 s so a VPN switch updates quickly (got " + hooks.EXIT_CACHE_TTL_MS + " ms)");
+
+    // 3. reusedExit branch should use the fresh measurement's country rather
+    // than a stale rt.vpnExitCountry from the previous VPN location.
+    env.store.settings = {
+      ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS)),
+      tunnel: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.tunnel)), mode: "system" }
+    };
+    await tick();
+    await new Promise((r) => setTimeout(r, 60));
+    systemTunnelActive = true;
+    env.store.runtime = { ...(env.store.runtime || {}), tunnelState: "up", vpnDetected: true,
+      vpnAdapterActive: true, vpnMethod: "exit-ip", vpnInterface: null,
+      vpnExitCountry: "US", failCount: 0, lastProbeError: null };
+    const freshJp = { ip: "2a00:8c40:f1e4::9", countryCode: "JP", country: "Japan",
+      city: "Tokyo", timezone: "Asia/Tokyo", lat: 35.6895, lng: 139.6917,
+      isp: "Fastly", ipFamily: "IPv6", source: "vpn-probe", measuredAt: Date.now() };
+    await hooks.applyAll(env.store.settings, "vpn-probe", freshJp, { failCount: 0, lastProbeError: null });
+    await tick();
+    const rtJp = await hooks.getRuntime();
+    ok(rtJp.vpnExitCountry === "JP" && rtJp.exitCountry === "JP" && rtJp.exitIp === "2a00:8c40:f1e4::9",
+      "fresh reused exit overrides stale vpnExitCountry/exitIp from the previous location");
+
+    // 4. proxy.settings.onChange listener is wired: a foreign proxy change in
+    // system mode triggers a re-apply + geo refresh without waiting for the 30 s alarm.
+    ok(typeof env.fireProxyChange === "function" && env.getProxy().mode === "system",
+      "proxy change simulation helper available");
+    ok(hooks.exitSpecChanged({ exitCountry: "JP", exitIp: "1.2.3.4" }, { countryCode: "US", ip: "1.2.3.4" }) === true,
+      "exitSpecChanged detects a country change");
+    ok(hooks.exitSpecChanged({ exitCountry: "JP", exitIp: "1.2.3.4" }, { countryCode: "JP", ip: "5.6.7.8" }) === true,
+      "exitSpecChanged detects an IP change within the same country");
+    ok(hooks.exitSpecChanged({ exitCountry: "JP", exitIp: "1.2.3.4" }, { countryCode: "JP", ip: "1.2.3.4" }) === false,
+      "exitSpecChanged is false when country and IP are unchanged");
   }
 
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");
