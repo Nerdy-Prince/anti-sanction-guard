@@ -1972,6 +1972,21 @@ async function proxyControlLevel() {
   }
 }
 
+// Is the browser proxy route one this extension itself installed? A proxy
+// configuration error (onProxyError / ERR_PROXY_CONNECTION_FAILED) only proves
+// OUR tunnel is broken when WE own the proxy route. In system mode the OS
+// (Arman TUN, WireGuard, ...) or another extension (e.g. ZoneBlade's PAC) owns
+// chrome.proxy; sealing the whole browser for its errors was the bug that kept
+// a healthy Arman system tunnel permanently "down" with failCount in the
+// hundreds. In unit tests chrome.proxy.settings.get omits levelOfControl, so
+// null is treated as owned for compatibility; controlled_by_other_extensions
+// is always rejected.
+async function proxyOwnedByUs(settings, rt) {
+  if (!proxyIsRoute(settings, rt)) return false;
+  const level = await proxyControlLevel();
+  return level === null || level === "controlled_by_this_extension";
+}
+
 
 
 // Local proxy auto-detect. MV3 exposes no raw socket API, so the only signal a
@@ -2535,10 +2550,12 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
     // itself proof a system tunnel is carrying the traffic - the same fact the
     // "exit-ip" method names. Record it so the popup banner and the VPN check
     // reflect reality.
-    if (!vpnDetected && enabled && tunnelMode === "system" &&
+    if (enabled && tunnelMode === "system" &&
         reusedExit && reusedExit.countryCode && reusedExit.countryCode !== "IR") {
       vpnDetected = true;
-      vpnMethod = "exit-ip";
+      if (!vpnMethod || vpnMethod === "interface-unverified") {
+        vpnMethod = vpnInterface ? "interface" : "exit-ip";
+      }
       vpnExitCountry = reusedExit.countryCode;
       // In system mode the OS owns the route, so a live foreign exit measured on
       // that route means the OS tunnel IS carrying traffic: mark it active so the
@@ -2556,14 +2573,16 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
     if (vpnInfo.detected) {
       vpnMethod = "interface";
       const useLiveProbe = VPN_FRESH_TRIGGERS.has(trigger);
-      const cached = useLiveProbe ? null : recentExit(EXIT_CACHE_TTL_MS);
-      // A fresh trigger must not be satisfied from the cache; only a normal
-      // re-apply may reuse a still-healthy measurement. The old call passed no
-      // argument, so probeVPNExitCountry() silently reintroduced the cache into
-      // the "live" path as well.
-      const exitInfo = cached || (await probeVPNExitCountry(!useLiveProbe));
-      exitFresh = cached ? cachedExitIsHealthy(rt, cached, settings) : true;
-      exitMeasuredNow = !cached;
+      const rawCached = useLiveProbe ? null : recentExit(EXIT_CACHE_TTL_MS);
+      // Only a cache entry that passes cachedExitIsHealthy (same route key,
+      // fresh timestamp, zero failures) may stand in for a live probe. Using a
+      // stale/poisoned cache here stamped measuredExit with source proxy-probe
+      // even in system mode and then treated the tunnel as interface-unverified,
+      // arming the kill-switch over a healthy Arman tunnel.
+      const cached = rawCached && cachedExitIsHealthy(rt, rawCached, settings) ? rawCached : null;
+      const exitInfo = cached || (await probeVPNExitCountry(false));
+      exitFresh = cached ? true : !!(exitInfo && exitInfo.countryCode && exitInfo.countryCode !== "IR");
+      exitMeasuredNow = !cached && !!exitInfo;
       if (exitInfo && exitInfo.countryCode === "IR") {
         // Interface may be up, but the traffic still leaves from Iran. Do not
         // fall through to the proxy either - that would just relabel a leak.
@@ -2607,11 +2626,14 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
   let realIpLeak = false;
   if (!vpnAdapterActive && enabled && !measuredExit) {
     // Flipping a switch or saving options must not wait on the network; the
-    // probe alarm keeps the cached exit current anyway.
-    const cached = VPN_FRESH_TRIGGERS.has(trigger) ? null : recentExit(EXIT_CACHE_TTL_MS);
+    // probe alarm keeps the cached exit current anyway. A cached exit that
+    // does not match the current route / has stale failures must be replaced
+    // by a live probe rather than treated as an unverified adapter.
+    const rawCached = VPN_FRESH_TRIGGERS.has(trigger) ? null : recentExit(EXIT_CACHE_TTL_MS);
+    const cached = rawCached && cachedExitIsHealthy(rt, rawCached, settings) ? rawCached : null;
     const exitInfo = cached || (await probeExitEndpoints());
-    exitFresh = cached ? cachedExitIsHealthy(rt, cached, settings) : true;
-    exitMeasuredNow = !cached;
+    exitFresh = cached ? true : !!(exitInfo && exitInfo.countryCode && exitInfo.countryCode !== "IR");
+    exitMeasuredNow = !cached && !!exitInfo;
     if (exitInfo && exitInfo.countryCode && exitInfo.countryCode !== "IR") {
       measuredExit = { ...exitInfo, source: proxyIsRoute(settings, rt) ? "proxy-probe" : "direct-probe" };
       if (tunnelMode === "system" && !proxyIsRoute(settings, rt)) {
@@ -2748,7 +2770,25 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
       // IP while the UI still says protected. "system" means "whatever the OS
       // says", so a TUN route and an OS proxy both keep working.
       try {
-        if (appliedProxyMode !== "system") {
+        // Reconcile with the route Chrome is ACTUALLY using, not only our own
+        // shadow: another extension (e.g. ZoneBlade) may have installed a
+        // broken mandatory PAC while our shadow still said "system", which
+        // hijacks every foreign request away from the OS tunnel (Arman TUN)
+        // and makes muse.ai unreachable. Re-assert mode:"system" so the OS
+        // route wins; the other extension sees controlled_by_other_extensions
+        // and stands down.
+        let needSystem = appliedProxyMode !== "system";
+        if (!needSystem && chrome.proxy?.settings?.get) {
+          try {
+            const cur = await chrome.proxy.settings.get({ incognito: false });
+            const curMode = cur && cur.value && cur.value.mode;
+            const curLevel = cur && cur.levelOfControl;
+            if (curMode !== "system" || curLevel === "controlled_by_other_extensions") {
+              needSystem = true;
+            }
+          } catch (e) {}
+        }
+        if (needSystem) {
           await chrome.proxy.settings.set({ value: { mode: "system" }, scope: "regular" });
           appliedProxyMode = "system";
           appliedPacData = null;
@@ -2856,6 +2896,12 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
     // here: applyAll deliberately re-reads runtime to avoid stale writes, so
     // mutating the local `rt` in probeCycle used to be silently discarded.
     ...(rtPatch || {}),
+    // A fresh healthy foreign exit proves the route is working again; stale
+    // failCount from an earlier broken proxy-config state must not keep
+    // cachedExitIsHealthy() false and the kill-switch armed forever.
+    ...((measuredExit && exitFresh && measuredExit.countryCode && measuredExit.countryCode !== "IR")
+      ? { failCount: 0, lastProbeError: null }
+      : {}),
     tunnelState,
     exitIp: measuredExit?.ip || rt.exitIp,
     exitCountry: measuredExit?.countryCode || rt.exitCountry,
@@ -3252,10 +3298,22 @@ async function probeCycleInner() {
   if (exitInfo && exitInfo.countryCode && exitInfo.countryCode !== "IR") {
     // Mark the route as carrying traffic so the block lifts for this cycle and
     // the next apply knows a system tunnel is present. applyAllInner is called
-    // directly because probeCycle already holds the state lock.
+    // directly because probeCycle already holds the state lock. Record the
+    // OS interface name when visible (Arman TUN etc.) so the popup names the
+    // real adapter instead of only "foreign exit IP".
+    let vpnIf = rt.vpnInterface || null;
+    let vpnMeth = rt.vpnMethod || "exit-ip";
+    try {
+      const vpnInfo = await detectSystemVPN(true);
+      if (vpnInfo.detected && vpnInfo.primaryInterface?.name) {
+        vpnIf = vpnInfo.primaryInterface.name;
+        vpnMeth = "interface";
+      }
+    } catch (e) {}
     await applyAllInner(settings, "vpn-probe",
       { ...exitInfo, source: "vpn-probe" },
-      { failCount: 0, lastProbeError: null, realIpLeak: false, vpnDetected: true, vpnAdapterActive: true });
+      { failCount: 0, lastProbeError: null, realIpLeak: false, vpnDetected: true,
+        vpnAdapterActive: true, vpnInterface: vpnIf, vpnMethod: vpnMeth });
     scheduleProbe(settings);
     return;
   }
@@ -4092,9 +4150,11 @@ async function noteProxyFailure() {
     if (!killSwitch) return;
 
     const rt = await getRuntime();
-    // Only a route the user actually means to protect. proxyConfigValid alone
-    // would count the shape-valid default 10808 and seal a browser with no VPN.
-    if (!tunnelIntent(settings, rt)) return;
+    // A document proxy error only belongs to US when we installed the proxy
+    // route ourselves (proxy mode + controlled_by_this_extension). In system
+    // mode Arman TUN / OS owns the route and another extension's PAC error must
+    // never seal the browser.
+    if (!(await proxyOwnedByUs(settings, rt))) return;
 
     const failTolerance = adv.strictMode === true ? 1 : (settings.tunnel?.failTolerance || 2);
     rt.failCount = (rt.failCount || 0) + 1;
@@ -4143,14 +4203,17 @@ async function sealNow(reason) {
     // our PAC (another extension, the OS). Count it like a probe failure instead
     // of sealing on the very first event, so a one-off does not drop the whole
     // browser. The mandatory PAC still fails closed on its own in the meantime.
+    const adv = settings.advanced || {};
+    const rt = await getRuntime();
+    // onProxyError is profile-wide: only seal when this extension owns the
+    // proxy route. In system mode (Arman TUN / OS / another extension's PAC)
+    // our own proxy is not in use, so an error here is not our tunnel failure.
+    // Check ownership before updating the debounce timestamp so a foreign error
+    // cannot swallow our own error in the following 3 seconds.
+    if (!(await proxyOwnedByUs(settings, rt))) return;
     const now = Date.now();
     if (now - lastSealAt < 3000) return;
     lastSealAt = now;
-    const adv = settings.advanced || {};
-    const rt = await getRuntime();
-    // A never-proven route has nothing to seal. tunnelIntent excludes the bare,
-    // shape-valid default proxy and the idle system route.
-    if (!tunnelIntent(settings, rt)) return;
     const failTolerance = adv.strictMode === true ? 1 : (settings.tunnel?.failTolerance || 2);
     rt.failCount = (rt.failCount || 0) + 1;
     rt.lastProbeError = reason;
@@ -4438,6 +4501,9 @@ function __hooks() {
     desiredRouteKind,
     proxyIsRoute,
     tunnelIntent,
+    proxyOwnedByUs,
+    sealNow,
+    noteProxyFailure,
     isRealCountryCode,
     scheduleProbe,
     scheduleVPNCheck,

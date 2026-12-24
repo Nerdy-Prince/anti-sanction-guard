@@ -28,6 +28,7 @@ function makeChrome() {
   const alarmCalls = [];
   const storageListeners = [];
   let proxyValue = null;
+  let proxyLevel = "controlled_by_this_extension";
   let webrtcPolicy = null;
   let geolocationEnabled = true;
 
@@ -83,7 +84,7 @@ const chrome = {
         async set({ value }) {
           proxyValue = JSON.parse(JSON.stringify(value));
         },
-        async get() { return { value: proxyValue ? JSON.parse(JSON.stringify(proxyValue)) : null }; },
+        async get() { return { value: proxyValue ? JSON.parse(JSON.stringify(proxyValue)) : null, levelOfControl: proxyLevel }; },
         clear() { proxyValue = { mode: "direct" }; },
         onChange: { addListener() {} }
       }
@@ -161,6 +162,7 @@ const chrome = {
     notifications,
     alarmCalls,
     getProxy: () => proxyValue,
+    setProxyLevel: (lv) => { proxyLevel = lv; },
     getPolicy: () => webrtcPolicy,
     getGeolocation: () => geolocationEnabled
   };
@@ -1396,6 +1398,64 @@ async function main() {
     const exitRU = await hooks.probeExitEndpoints();
     ok(exitRU && exitRU.countryCode === "RU",
       "a real RU answer is adopted normally");
+  }
+
+
+  console.log("system tunnel with another extension owning chrome.proxy (Arman + ZoneBlade)");
+  {
+    // Repro of the reported failure: mode=system, Arman TUN interface visible,
+    // VPN healthy, but ZoneBlade holds chrome.proxy with a broken PAC
+    // (controlled_by_other_extensions). onProxyError / proxy-error must NOT
+    // seal the browser, and a healthy foreign exit under system mode must
+    // clear stale failCount and mark the tunnel up.
+    env.store.settings = {
+      ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS)),
+      tunnel: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.tunnel)), mode: "system", failTolerance: 1 },
+      advanced: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.advanced)), strictMode: true }
+    };
+    await tick();
+    await new Promise((r) => setTimeout(r, 60));
+    env.setProxyLevel("controlled_by_other_extensions");
+    env.store.runtime = { ...(env.store.runtime || {}), tunnelState: "down", vpnDetected: false,
+      vpnAdapterActive: false, vpnMethod: null, vpnExitCountry: null, failCount: 200,
+      lastProbeError: "proxy-config-error", blockArmed: true };
+    await hooks.setBlock(true, [], []);
+    systemTunnelActive = true;
+    fetchMode = "up";
+    await hooks.probeCycle();
+    await tick();
+    let rtZ = await hooks.getRuntime();
+    ok(rtZ.vpnDetected === true && rtZ.vpnAdapterActive === true,
+      "foreign exit on genuine OS system route (even with other-extension proxy) is detected as active VPN");
+    ok(rtZ.tunnelState === "up" && !env.dynamicRules.some((r) => r.id === hooks.DNR_BLOCK_ID),
+      "tunnel is up and kill-switch lifted");
+    ok((rtZ.failCount || 0) === 0 && !rtZ.lastProbeError,
+      "healthy probe clears stale failCount/proxy-config-error");
+    // proxy failures must not seal while another extension owns chrome.proxy
+    await hooks.noteProxyFailure();
+    await hooks.sealNow("proxy-config-error");
+    await tick();
+    rtZ = await hooks.getRuntime();
+    ok(rtZ.tunnelState === "up" && (rtZ.failCount || 0) === 0,
+      "onProxyError / document proxy-error do NOT seal a system tunnel when chrome.proxy is owned by another extension");
+    // Sanity: when WE own the proxy route in proxy mode, sealNow still counts failures
+    env.store.settings = {
+      ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS)),
+      tunnel: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.tunnel)), mode: "proxy", failTolerance: 1 },
+      advanced: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.advanced)), strictMode: true }
+    };
+    env.setProxyLevel("controlled_by_this_extension");
+    await tick();
+    await new Promise((r) => setTimeout(r, 60));
+    const beforeCount = ((await hooks.getRuntime()).failCount || 0);
+    await hooks.sealNow("proxy-config-error");
+    await tick();
+    const afterRt = await hooks.getRuntime();
+    ok((afterRt.failCount || 0) === beforeCount + 1 && afterRt.tunnelState === "down",
+      "when this extension owns the proxy in proxy mode, proxy-config-error still seals fail-closed");
+    env.setProxyLevel("controlled_by_this_extension");
+    systemTunnelActive = true;
+    fetchMode = "up";
   }
 
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");
