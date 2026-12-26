@@ -154,6 +154,16 @@ async function activeHost() {
 
 async function loadStatus(attempt) {
   const host = await activeHost();
+  // First paint from storage: a storage read answers in a few ms even while
+  // the MV3 worker is waking. This makes the popup show the last known geo/spec
+  // immediately instead of waiting up to SEND_TIMEOUT_MS for GET_STATUS.
+  if (attempt === 0) {
+    try {
+      const data = await chrome.storage.local.get(["runtime", "settings"]);
+      if (data.runtime) render(data.runtime);
+      if (data.settings) syncSwitches(data.settings);
+    } catch (e) {}
+  }
   let resp = await send({ type: "GET_STATUS", host: host });
   if (!resp || !resp.ok) {
     if (attempt < 2) {
@@ -688,10 +698,16 @@ document.addEventListener("DOMContentLoaded", async () => {
         paintLevel(p.level);
       }
     }
-    // A full reload also refreshes the level panel, the host override and
-    // the profile badge; render() alone only knew about tunnel values and
-    // left those stale after a background state write.
-    if (changes.runtime || settingsChanged) scheduleReload(40);
+    // Paint the new runtime directly from the storage event instead of taking
+    // another GET_STATUS round trip. This removes a worker round trip and the
+    // 40 ms timer from every geo/state update, so the popup repaints in the
+    // same tick as the write.
+    if (changes.runtime && changes.runtime.newValue) {
+      render(changes.runtime.newValue);
+      if (settingsChanged) scheduleReload(0);
+    } else if (settingsChanged) {
+      scheduleReload(0);
+    }
   });
 
   // The worker broadcasts every state change. It writes storage first, but
@@ -699,11 +715,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   // another popup tab might not have installed yet.
   chrome.runtime.onMessage.addListener((msg) => {
     if (!msg || (msg.type !== "RUNTIME_UPDATED" && msg.type !== "VPN_STATUS")) return;
-    scheduleReload(40);
+    scheduleReload(0);
   });
 
   // Slow safety poll: catches anything a broadcast missed.
-  setInterval(() => loadStatus(0), 5000);
+  setInterval(() => loadStatus(0), 15000);
 
   // Initial load: GET_STATUS is a storage read, so geo is on screen well
   // inside a second even while the worker is waking up.

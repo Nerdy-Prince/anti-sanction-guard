@@ -1407,6 +1407,16 @@ const EXIT_ENDPOINTS = [
   { url: "https://api.country.is/", parse: (d) => ({ cc: d.country, ip: d.ip, country: d.country }) }
 ];
 
+// Fast, rich providers for the steady-state/lean probe. ipwho.is and ipinfo.io
+// answer IP + country + city + timezone in one request; api.ip.sb is the
+// fastest rich fallback. ipapi.co is often rate-limited (403) so it stays in
+// the full set only, not in the quick front line.
+const QUICK_EXIT_URLS = ["https://ipwho.is/", "https://ipinfo.io/json", "https://api.ip.sb/geoip"];
+function quickExitEndpoints() {
+  const q = EXIT_ENDPOINTS.filter((ep) => QUICK_EXIT_URLS.includes(ep.url));
+  return q.length >= 2 ? q : EXIT_ENDPOINTS.slice(0, 2);
+}
+
 // ================================================================
 // EXIT-NODE QUALITY: registered country + registry name
 // ================================================================
@@ -1784,31 +1794,55 @@ let probeDiag = { responses: 0, httpErrors: 0, transportErrors: 0 };
 // teach the profile a foreign country.
 async function probeExitEndpoints(timeoutMs = EXIT_PROBE_TIMEOUT_MS, opts = {}) {
   probeDiag = { responses: 0, httpErrors: 0, transportErrors: 0 };
-  // Data-usage optimisation: the steady-state cycle (an already-proven tunnel)
-  // only needs to confirm "am I still foreign, and which country?", so it asks
-  // the top two rich providers first. Any disagreement, an Iranian answer, or a
-  // blank result falls through to the FULL endpoint set, so correctness is never
-  // traded for traffic - only the common, boring healthy path skips the rest.
-  const endpoints = (opts.quick && EXIT_ENDPOINTS.length > 2)
-    ? EXIT_ENDPOINTS.slice(0, 2)
-    : EXIT_ENDPOINTS;
-  const quick = !!opts.quick && endpoints.length < EXIT_ENDPOINTS.length;
-  let results, withCountry, iran;
-  const run = async (eps) => {
-    const r = (await Promise.all(eps.map((ep) => fetchExitEndpoint(ep, timeoutMs)))).filter(Boolean);
+  // Two probe tiers:
+  //  - quick/lean (steady state, popup refresh, activity check): race the fast
+  //    rich providers (ipwho/ipinfo/ip.sb) with a short deadline and return the
+  //    moment two of them agree on the same non-IR country. This turns a
+  //    confirmation from up-to-6 s into a few hundred ms and stops waiting on
+  //    the slowest/hung provider.
+  //  - full (startup, failure, disagreement, leaked IR): ask every endpoint and
+  //    apply the strict-majority leak rule.
+  const useQuick = !!(opts.quick || opts.lean);
+  const quickEps = quickExitEndpoints();
+  const runAll = async (eps, tmo) => {
+    const r = (await Promise.all(eps.map((ep) => fetchExitEndpoint(ep, tmo)))).filter(Boolean);
     return r;
   };
-  results = await run(endpoints);
-  withCountry = results.filter((r) => r.countryCode);
-  iran = withCountry.filter((r) => r.countryCode === "IR");
-  if (quick) {
+  // Race the quick providers: resolve early on 2 agreeing non-IR countries.
+  const runQuickEarly = (eps, tmo) => new Promise((resolve) => {
+    const out = [];
+    let done = false;
+    const finish = () => { if (!done) { done = true; resolve(out.slice()); } };
+    const timer = setTimeout(finish, tmo);
+    for (const ep of eps) {
+      fetchExitEndpoint(ep, tmo).then((r) => {
+        if (done) return;
+        if (r) out.push(r);
+        // Two agreeing non-IR -> good enough for confirmation/geo.
+        const nonIr = out.filter((x) => x && x.countryCode && x.countryCode !== "IR");
+        if (nonIr.length >= 2 && nonIr[0].countryCode === nonIr[1].countryCode) {
+          clearTimeout(timer);
+          finish();
+        }
+      }).catch(() => {});
+    }
+  });
+  let results;
+  if (useQuick) {
+    const quickTmo = Math.min(timeoutMs, opts.lean ? 1500 : 2200);
+    results = await runQuickEarly(quickEps, quickTmo);
+  } else {
+    results = await runAll(EXIT_ENDPOINTS, timeoutMs);
+  }
+  let withCountry = results.filter((r) => r.countryCode);
+  let iran = withCountry.filter((r) => r.countryCode === "IR");
+  if (useQuick) {
     // Need at least two agreeing non-IR answers to trust a quick pass (one
     // provider can be stale/wrong). Anything else => full probe.
     const nonIr = withCountry.filter((r) => r.countryCode !== "IR");
     const agree = nonIr.length >= 2 && nonIr[0].countryCode === nonIr[1].countryCode;
     if (iran.length || !agree) {
-      const full = await run(EXIT_ENDPOINTS);
-      // Merge (full includes the first two again; keep the richer set).
+      const full = await runAll(EXIT_ENDPOINTS, timeoutMs);
       results = full;
       withCountry = results.filter((r) => r.countryCode);
       iran = withCountry.filter((r) => r.countryCode === "IR");
@@ -2995,14 +3029,18 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
   };
   await setRuntime(newRt);
 
-  // Broadcast spoof config to all content scripts (MAIN world via executeScript)
-  await broadcastSpoofConfig(profile, settings, measuredExit);
-
-  // Notify popup if open
+  // Notify popup FIRST: chrome.storage.local.set already wakes the popup, but
+  // the explicit message lets an open popup repaint immediately, before the
+  // per-tab spoof broadcast loop (which can await many frames) finishes.
   try {
     chrome.runtime.sendMessage({ type: "RUNTIME_UPDATED", runtime: newRt }).catch(() => {});
     chrome.runtime.sendMessage({ type: "VPN_STATUS", ...newRt }).catch(() => {});
   } catch (e) {}
+
+  // Broadcast spoof config to all content scripts (MAIN world via executeScript).
+  // Only inject frames for documents not yet configured (the common case is a
+  // no-op); run it after notifying the UI and never let it delay the return.
+  try { broadcastSpoofConfig(profile, settings, measuredExit); } catch (e) {}
 
   return newRt;
 }
@@ -3054,6 +3092,14 @@ async function broadcastSpoofConfig(profile, settings, measuredExit) {
   try {
     // Query active HTTP(S) tabs with their frames to inject per-frame
     const tabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
+    // Fetch the runtime and install id ONCE per broadcast, not per frame; the
+    // old per-frame getRuntime()/storage.session round trips made a single
+    // apply take seconds on browsers with many tabs/frames.
+    let rt = null, installId = null;
+    try { rt = await getRuntime(); } catch (e) { rt = {}; }
+    try { installId = await getInstallId(); } catch (e) { installId = null; }
+    const seenDocs = new Set();
+
     for (const tab of tabs) {
       if (!tab.id || !tab.url || !/^https?:/.test(tab.url)) continue;
 
@@ -3065,7 +3111,7 @@ async function broadcastSpoofConfig(profile, settings, measuredExit) {
 
       for (const frame of frames) {
         // Skip if already injected in this document
-        if (frame.documentId && injectedDocs.includes(frame.documentId)) {
+        if (frame.documentId && (injectedDocs.includes(frame.documentId) || seenDocs.has(frame.documentId))) {
           continue;
         }
 
@@ -3074,7 +3120,6 @@ async function broadcastSpoofConfig(profile, settings, measuredExit) {
         if (frame.url) {
           try { frameHost = new URL(frame.url).hostname; } catch (_) {}
         }
-        const rt = await getRuntime();
         const siteCfg = enabled ? computeSiteCfg(frameHost, settings, rt) : { disabled: true, host: frameHost };
 
         // Build frame-specific config with site-specific adjustments
@@ -3117,7 +3162,7 @@ async function broadcastSpoofConfig(profile, settings, measuredExit) {
           // Per-install salt for the page-side noise seed. Additive: a config
           // without it keeps the old (profile-only) seed, so older callers and
           // the test harness are unaffected.
-          installId: await getInstallId(),
+          installId: installId,
           disabled: siteCfg.disabled
         };
 
@@ -3143,9 +3188,11 @@ async function broadcastSpoofConfig(profile, settings, measuredExit) {
             args: [frameCfg],
             world: "MAIN"
           });
-          // Mark this document as configured
+          // Mark this document as configured (fire-and-forget: the ledger is
+          // an optimisation, waiting on storage here serialises every frame).
           if (frame.documentId) {
-            await markDocumentInjected(tab.id, frame.documentId);
+            seenDocs.add(frame.documentId);
+            markDocumentInjected(tab.id, frame.documentId).catch(() => {});
           }
         } catch (e) {
           // Ignore errors for restricted URLs (chrome://, extension pages, etc.)
@@ -3319,7 +3366,13 @@ async function probeCycleInner() {
   // live; an Iranian exit is proof it is not (or it leaked). This is the only
   // reliable detector on Linux/Windows, where the interface scan cannot see a
   // TUN (chrome.system.network is effectively ChromeOS-only / allowlisted).
-  const exitInfo = await probeVPNExitCountry(false);
+  const startSys = Date.now();
+  // A proven system tunnel needs only a quick confirmation, exactly like the
+  // PAC branch; a warm-up/failed state asks the full provider set.
+  const exitInfo = wasUp
+    ? await probeExitEndpoints(EXIT_PROBE_TIMEOUT_MS, { quick: true })
+    : await probeVPNExitCountry(false);
+  const latencySys = Date.now() - startSys;
   if (exitInfo && exitInfo.countryCode && exitInfo.countryCode !== "IR") {
     // Mark the route as carrying traffic so the block lifts for this cycle and
     // the next apply knows a system tunnel is present. applyAllInner is called
@@ -3338,7 +3391,8 @@ async function probeCycleInner() {
     await applyAllInner(settings, "vpn-probe",
       { ...exitInfo, source: "vpn-probe" },
       { failCount: 0, lastProbeError: null, realIpLeak: false, vpnDetected: true,
-        vpnAdapterActive: true, vpnInterface: vpnIf, vpnMethod: vpnMeth });
+        vpnAdapterActive: true, vpnInterface: vpnIf, vpnMethod: vpnMeth,
+        latencyMs: latencySys });
     scheduleProbe(settings);
     return;
   }
@@ -3423,7 +3477,7 @@ function scheduleGeoRefresh(force = false) {
       // probe deadline so chained exits (home -> relay -> exit) still answer
       // instead of hitting the 900 ms popup fast path and timing out.
       lastActivityExitCheckAt = Date.now();
-      const exit = await probeExitEndpoints(Math.max(FAST_GEO_TIMEOUT_MS, 3000));
+      const exit = await probeExitEndpoints(Math.max(FAST_GEO_TIMEOUT_MS, 1800), { lean: true });
       if (!exit || !exit.countryCode) return;
       if (exit.countryCode === "IR") {
         // The route now exits from Iran (VPN off/leaked). Do not keep showing
@@ -3468,7 +3522,7 @@ function refreshExitOnActivity() {
       // A quick 2-provider probe is enough to spot a changed IP/country; if the
       // two disagree or fail it falls back to the full endpoint set (see
       // probeExitEndpoints), so a subtle switch cannot hide behind one provider.
-      const exit = await probeExitEndpoints(2500, { quick: true });
+      const exit = await probeExitEndpoints(1800, { lean: true });
       if (!exit || !exit.countryCode) return;
       if (exit.countryCode === "IR") {
         // Route now exits from Iran: let the full cycle seal/update state.
@@ -3934,9 +3988,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       switch (msg.type) {
         case "GET_STATUS": {
           const settings = await getSettings();
-          const rt = await getRuntime();
+          let rt = await getRuntime();
           const host = msg.host || "";
           const siteCfg = settings.enabled ? effectiveProfile(settings, rt.measuredExit || { countryCode: rt.exitCountry }) : { disabled: true };
+          // Opening the popup asks for status: if the cached measurement is
+          // older than 10 s, kick a lean background re-measure so the geo/spec
+          // shown refreshes without the user pressing refresh.
+          if (settings.enabled && settings.tunnel?.enabled !== false &&
+              (!rt.lastProbe || Date.now() - rt.lastProbe > 10000)) {
+            try { refreshExitOnActivity(); } catch (e) {}
+          }
           siteCfg.host = host;
           sendResponse({
             ok: true,

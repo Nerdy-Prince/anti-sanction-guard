@@ -1324,12 +1324,17 @@ async function main() {
     hostLog.length = 0;
     await hooks.probeCycle();
     await tick();
-    const topTwo = hostLog.filter((u) => u.indexOf("ipapi.co") !== -1 || u.indexOf("ipwho.is") !== -1).length;
-    const others = hostLog.filter((u) =>
-      u.indexOf("ipinfo.io") !== -1 || u.indexOf("ifconfig.me") !== -1 ||
-      u.indexOf("ipify.org") !== -1 || u.indexOf("ip.sb") !== -1 || u.indexOf("country.is") !== -1).length;
-    ok(topTwo === 2, "steady-state cycle asks the top two providers exactly once (got " + topTwo + ")");
-    ok(others === 0, "steady-state cycle skips the remaining endpoints on agreement (got " + others + ")");
+    // Steady-state quick probe races the fast rich providers (ipwho/ipinfo/
+    // ip.sb) and returns early once two agree, so it never touches the slow or
+    // address-only fallbacks (ifconfig/ipify/country.is).
+    const fastAsked = hostLog.filter((u) =>
+      u.indexOf("ipwho.is") !== -1 || u.indexOf("ipinfo.io") !== -1 ||
+      u.indexOf("api.ip.sb") !== -1).length;
+    const auxAsked = hostLog.filter((u) =>
+      u.indexOf("ifconfig.me") !== -1 || u.indexOf("ipify.org") !== -1 ||
+      u.indexOf("country.is") !== -1).length;
+    ok(fastAsked >= 2 && fastAsked <= 3, "steady-state quick probe asks at most the three fast rich providers (got " + fastAsked + ")");
+    ok(auxAsked === 0, "steady-state cycle skips slow/address-only endpoints on early agreement (got " + auxAsked + ")");
     rtQ = await hooks.getRuntime();
     ok(rtQ.tunnelState === "up", "tunnel stays up on the quick pass");
   }
