@@ -810,6 +810,22 @@ async function main() {
     ok(sub.format(1234.5) === "1,234.5", "subclass Intl.NumberFormat still formats");
     ok(I.NumberFormat.prototype.constructor === I.NumberFormat,
       "Intl.NumberFormat.prototype.constructor points at the visible constructor");
+    // Static methods must survive the constructor wrap: chatgpt.com crashes
+    // with "Intl.NumberFormat.supportedLocalesOf is not a function" when the
+    // wrapper replaces the native and drops its own statics.
+    ok(typeof I.NumberFormat.supportedLocalesOf === "function",
+      "Intl.NumberFormat.supportedLocalesOf survives the spoof wrapper");
+    ok(Array.isArray(I.NumberFormat.supportedLocalesOf(["en", "de"])) &&
+      I.NumberFormat.supportedLocalesOf(["en", "de"]).length >= 1,
+      "Intl.NumberFormat.supportedLocalesOf returns a locale array");
+    ok(typeof I.DateTimeFormat.supportedLocalesOf === "function" &&
+      typeof I.Collator.supportedLocalesOf === "function" &&
+      typeof I.PluralRules.supportedLocalesOf === "function" &&
+      typeof I.RelativeTimeFormat.supportedLocalesOf === "function" &&
+      typeof I.ListFormat.supportedLocalesOf === "function" &&
+      typeof I.Segmenter.supportedLocalesOf === "function" &&
+      typeof I.DisplayNames.supportedLocalesOf === "function",
+      "every wrapped Intl constructor keeps supportedLocalesOf");
   }
 
   // ---- 7b. patches must be indistinguishable from native ----

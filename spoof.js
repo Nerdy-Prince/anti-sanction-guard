@@ -656,6 +656,19 @@
           Object.defineProperty(Wrapper, "name", { value: name, configurable: true });
           Object.defineProperty(Wrapper, "length", { value: Orig.length, configurable: true });
           Object.defineProperty(Wrapper, "prototype", { value: Orig.prototype, writable: false, configurable: false });
+          // Static methods/properties on the native constructor (most notably
+          // Intl.NumberFormat.supportedLocalesOf / Intl.DateTimeFormat.
+          // supportedLocalesOf) were dropped when Intl[name] was replaced by a
+          // plain function, which crashed chatgpt.com with "TypeError:
+          // Intl.NumberFormat.supportedLocalesOf is not a function". Copy every
+          // own static from Orig onto the wrapper with its original descriptor
+          // so the wrapper exposes the exact native surface (including
+          // supportedLocalesOf) and `Object.getOwnPropertyNames` matches.
+          for (const key of Object.getOwnPropertyNames(Orig)) {
+            if (key === "name" || key === "length" || key === "prototype") continue;
+            const desc = Object.getOwnPropertyDescriptor(Orig, key);
+            if (desc) Object.defineProperty(Wrapper, key, desc);
+          }
         } catch (e) {}
         // Intl.NumberFormat.prototype.constructor must point back at the
         // visible constructor; after wrapping it still pointed at the hidden
