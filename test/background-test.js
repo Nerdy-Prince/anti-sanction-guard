@@ -1608,6 +1608,70 @@ async function main() {
       "PAC directive uses PROXY keyword for http");
     ok(typeof hooks.scanLocalVpnPorts === "function",
       "scanLocalVpnPorts is exported for the options scanner");
+
+    // Response classifier: must accept Arman/Vista text/plain 400, sing-box/bare
+    // 400, authenticated 407, plain 200; reject HTML dashboards.
+    const cMixed = hooks.classifyLocalPortResponse({ status: 400, headers: { get: (k) => k === "content-type" ? "text/plain; charset=utf-8" : null } });
+    ok(cMixed.alive === true && cMixed.family === "mixed-or-http400" && cMixed.socks === true,
+      "Vista/Arman text/plain 400 classified as mixed/HTTP proxy");
+    const cBare = hooks.classifyLocalPortResponse({ status: 400, headers: { get: () => null } });
+    ok(cBare.alive === true && cBare.family === "bare400",
+      "bare 400 classified as sing-box/Residential proxy");
+    const cAuth = hooks.classifyLocalPortResponse({ status: 407, headers: { get: (k) => k === "proxy-authenticate" ? "Basic realm=\"Arman VPN\"" : "text/plain" } });
+    ok(cAuth.alive === true && cAuth.family === "auth-http",
+      "407 classified as authenticated HTTP proxy");
+    const cHtml = hooks.classifyLocalPortResponse({ status: 200, headers: { get: (k) => k === "content-type" ? "text/html; charset=utf-8" : null } });
+    ok(cHtml.alive === false && cHtml.family === "html200",
+      "HTML dashboard on 10820/11820 rejected as proxy listener");
+    ok(typeof hooks.probePortAnyProxy === "function" && typeof hooks.deepScanProxyPorts === "function" && typeof hooks.probeExitViaPac === "function",
+      "scanner internals exported for diagnostics");
+  }
+
+  console.log("port scanner custom port + scheme correction");
+  {
+    // scanLocalVpnPorts must include an explicit custom port passed from the
+    // options form (even if it was never seen before).
+    const prevFetch = ctx.fetch;
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u === "http://127.0.0.1:45678/") {
+        return { ok: false, status: 400, headers: { get: () => "text/plain; charset=utf-8" } };
+      }
+      if (u.indexOf("127.0.0.1:") !== -1) throw new Error("ECONNREFUSED");
+      return prevFetch(url);
+    };
+    const t0 = Date.now();
+    const res = await hooks.scanLocalVpnPorts({ port: 45678 });
+    ctx.fetch = prevFetch;
+    ok(res && res.ok === true, "scanLocalVpnPorts completes with custom port");
+    ok(res.ports.some((p) => p.port === 45678 && p.scheme === "http"),
+      "custom typed port 45678 is detected and listed with http scheme");
+    ok(Date.now() - t0 < 5000, "non-deep scan with custom port stays fast");
+
+    // When a plaintext loopback proxy is saved with scheme "https", applyAll
+    // must auto-correct it to "http" instead of installing a broken HTTPS PAC.
+    env.store.settings = {
+      ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS)),
+      enabled: true,
+      tunnel: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.tunnel)), mode: "proxy" },
+      proxy: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.proxy)), scheme: "https", host: "127.0.0.1", port: 45678, pinned: true }
+    };
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u === "http://127.0.0.1:45678/") {
+        return { ok: false, status: 400, headers: { get: () => "text/plain; charset=utf-8" } };
+      }
+      return prevFetch(url);
+    };
+    await hooks.applyAll(env.store.settings, "patch");
+    await tick();
+    ctx.fetch = prevFetch;
+    const savedProxy = (await hooks.getSettings()).proxy;
+    ok(savedProxy.scheme === "http", "plaintext loopback port saved as https is auto-corrected to http (got " + savedProxy.scheme + ")");
+    const pac2 = env.getProxy();
+    ok(pac2 && pac2.mode === "pac_script" && pac2.pacScript.data.indexOf("PROXY 127.0.0.1:45678") !== -1 &&
+      pac2.pacScript.data.indexOf("HTTPS 127.0.0.1:45678") === -1,
+      "PAC uses PROXY keyword after auto-correction");
   }
 
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");

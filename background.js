@@ -2165,6 +2165,36 @@ let lastResidentialProxy = null; // { host, port, scheme, at }
   // the priority probe; a bounded parallel sweep of the ephemeral range covers
   // a brand-new port when none of the remembered ones answers.
 const RESIDENTIAL_KNOWN_PORTS = [19252, 33685, 35649, 36213, 39705, 39975, 34949, 18081];
+// Every loopback port the extension has ever connected through or detected.
+// The Residential/Vista/Arman forwarders pick a fresh random port each launch
+// (e.g. 41055, 36361, 33093, 35803, 38867, 44565 in the user's history), so
+// persisting the seen set lets the scanner and Residential auto-detect try the
+// current launch's port first instead of sweeping 28k ports.
+const SEEN_LOCAL_PORTS_KEY = "asg-seen-local-ports";
+const SEEN_LOCAL_PORTS_MAX = 24;
+let seenLocalPorts = [];
+try {
+  const _seen = chrome.storage && chrome.storage.local && chrome.storage.local.get;
+  if (_seen) {
+    Promise.resolve(chrome.storage.local.get(SEEN_LOCAL_PORTS_KEY)).then((d) => {
+      const arr = d && Array.isArray(d[SEEN_LOCAL_PORTS_KEY]) ? d[SEEN_LOCAL_PORTS_KEY] : [];
+      for (const p of arr) {
+        const n = Number(p);
+        if (Number.isFinite(n) && n >= 1024 && n <= 65535 && !seenLocalPorts.includes(n)) seenLocalPorts.push(n);
+      }
+    }).catch(() => {});
+  }
+} catch (e) {}
+function rememberSeenLocalPort(port) {
+  const n = Number(port);
+  if (!Number.isFinite(n) || n < 1024 || n > 65535) return;
+  if ([1080, 1081, 10808, 10809, 10810, 11810, 11820, 9060, 9061, 7890, 7891, 2080, 2081, 8889, 8118, 9050].includes(n)) return;
+  seenLocalPorts = [n, ...seenLocalPorts.filter(x => x !== n)].slice(0, SEEN_LOCAL_PORTS_MAX);
+  try {
+    const set = chrome.storage.local.set({ [SEEN_LOCAL_PORTS_KEY]: [...seenLocalPorts] });
+    if (set && typeof set.catch === "function") set.catch(() => {});
+  } catch (e) {}
+}
 const RESIDENTIAL_SCAN_PORTS = (() => {
   const out = [];
   // Linux default ephemeral range 32768-60999. Every random forwarder port is
@@ -2191,46 +2221,74 @@ function isResidentialProxyResponse(res) {
 function looksLikeHttpProxyStatus(status) { return status === 400 || status === 407; }
 function looksLikeResidentialSignature(res) { return isResidentialProxyResponse(res); }
 
-async function probePortHttpProxy(port, timeoutMs = 500) {
-  if (!port || port < 1 || port > 65535) return false;
+// Classify an arbitrary local HTTP/mixed proxy listener response from a
+// loopback origin-form `GET /`. Returns:
+//   { alive, http, socks, scheme, family }
+// - status 407: authenticated HTTP proxy
+// - status 400 with text/plain: Arman/Vista/mixed proxy ("This is a proxy...")
+// - status 400 with empty content-type: sing-box mixed (10808) or Residential
+//   forwarder; both accept HTTP CONNECT and SOCKS5
+// - status 200 text/plain: plain HTTP listener
+// - HTML (dashboard 10820/11820 etc.) is NOT treated as a proxy port.
+function classifyLocalPortResponse(r) {
+  if (!r) return { alive: false, http: false, socks: false, scheme: null, family: null };
+  const status = r.status;
+  const ct = r.headers && typeof r.headers.get === "function" ? (r.headers.get("content-type") || "") : "";
+  if (status === 407) {
+    const realm = r.headers && typeof r.headers.get === "function" ? (r.headers.get("proxy-authenticate") || "") : "";
+    return { alive: true, http: true, socks: false, scheme: "http", family: "auth-http", realm };
+  }
+  if (status === 400) {
+    if (/text\/plain/i.test(ct)) {
+      return { alive: true, http: true, socks: true, scheme: "http", family: "mixed-or-http400" };
+    }
+    if (ct.trim() === "") {
+      return { alive: true, http: true, socks: true, scheme: "http", family: "bare400" };
+    }
+    return { alive: false, http: false, socks: false, scheme: null, family: "html400" };
+  }
+  if (status === 200) {
+    if (/text\/plain/i.test(ct)) {
+      return { alive: true, http: true, socks: false, scheme: "http", family: "plain200" };
+    }
+    return { alive: false, http: false, socks: false, scheme: null, family: "html200" };
+  }
+  return { alive: false, http: false, socks: false, scheme: null, family: "other" };
+}
+
+async function probePortAnyProxy(port, timeoutMs = 450) {
+  if (!port || port < 1 || port > 65535) return { alive: false, http: false, socks: false, scheme: null, family: null };
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeoutMs);
   try {
     const res = await fetch("http://127.0.0.1:" + port + "/",
       { method: "GET", signal: ctl.signal, redirect: "manual", cache: "no-store" });
-    return isResidentialProxyResponse(res);
+    return classifyLocalPortResponse(res);
   } catch (e) {
-    return false;
+    return { alive: false, http: false, socks: false, scheme: null, family: null };
   } finally {
     clearTimeout(t);
   }
 }
-// Generic "is any local HTTP/mixed proxy listening on this port" check used to
-// verify a user-pinned choice (Vista/Arman/Residential/other) before letting
-// Residential auto-detection override it.
+
+// True when the port looks like ANY local HTTP/mixed proxy listener. The old
+// implementation only accepted bare-400, so a user-configured "http" or
+// "socks5" pinned port on Arman (10810), Vista (11810), sing-box (10808) etc.
+// was misclassified as dead and got overwritten by Residential auto-detect.
+async function probePortHttpProxy(port, timeoutMs = 500) {
+  const c = await probePortAnyProxy(port, timeoutMs);
+  return c.alive === true;
+}
 async function probeAnyLocalProxyAlive(port, timeoutMs = 400) {
-  if (!port || port < 1 || port > 65535) return false;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), timeoutMs);
-  try {
-    const res = await fetch("http://127.0.0.1:" + port + "/",
-      { method: "GET", signal: ctl.signal, redirect: "manual", cache: "no-store" });
-    if (!res) return false;
-    if (res.status === 400 || res.status === 407) {
-      const ct = res.headers && typeof res.headers.get === "function" ? (res.headers.get("content-type") || "") : "";
-      return !/html|json/i.test(ct);
-    }
-    return res.status === 200;
-  } catch (e) {
-    return false;
-  } finally {
-    clearTimeout(t);
-  }
+  const c = await probePortAnyProxy(port, timeoutMs);
+  return c.alive === true;
 }
 async function probeResidentialPort(port, timeoutMs = 450) {
-  const ok = await probePortHttpProxy(port, timeoutMs);
-  return ok ? { port, scheme: "http" } : null;
+  const c = await probePortAnyProxy(port, timeoutMs);
+  const ok = c.alive === true && !!c.http && (c.family === "bare400" || c.family === "auth-http" || c.family === "plain200");
+  return ok ? { port, scheme: c.scheme || "http", family: c.family } : null;
 }
+
 
 // Probe a small prioritised list of likely Residential VPN ports. The app's
 // forwarder port is random per launch but always an ephemeral port; checking
@@ -2251,10 +2309,12 @@ async function detectResidentialProxyPort(opts = {}) {
     const cached = await chrome.storage.session.get(RESIDENTIAL_PROXY_CACHE_KEY);
     if (cached && cached[RESIDENTIAL_PROXY_CACHE_KEY]) addPriority(cached[RESIDENTIAL_PROXY_CACHE_KEY]);
   } catch (e) {}
+  for (const p of seenLocalPorts) addPriority(p);
   for (const p of RESIDENTIAL_KNOWN_PORTS) addPriority(p);
 
   const remember = (port) => {
     lastResidentialProxy = { host: "127.0.0.1", port, scheme: "http", at: Date.now() };
+    rememberSeenLocalPort(port);
     try {
       const set = chrome.storage.session.set({ [RESIDENTIAL_PROXY_CACHE_KEY]: port });
       if (set && typeof set.catch === "function") set.catch(() => {});
@@ -2333,6 +2393,7 @@ function rememberProxyChoice(proxy) {
   if (h !== "127.0.0.1" && h !== "localhost" && h !== "::1") return;
   const port = Number(p.port);
   if (!Number.isFinite(port) || port < 1 || port > 65535) return;
+  rememberSeenLocalPort(port);
   if ([10808, 10809, 10810, 11810, 9060].includes(port)) return;
   lastResidentialProxy = { host: "127.0.0.1", port, scheme: p.scheme || "http", at: Date.now() };
 }
@@ -2348,6 +2409,10 @@ function rememberProxyChoice(proxy) {
 const VPN_SCAN_ORIGIN_TIMEOUT_MS = 500;
 const VPN_SCAN_EXIT_TIMEOUT_MS = 6000;
 let proxyScanActive = false;
+// While scanLocalVpnPorts is probing a candidate, webRequest.onAuthRequired must
+// answer the candidate's 407 challenge too (the saved creds belong to the local
+// VPN proxy the user runs, not just the currently saved port).
+let scanAuthTarget = null;
 
 function pacDirectiveForProxy(proxyCfg) {
   const p = proxyCfg || {};
@@ -2451,10 +2516,11 @@ async function probeExitViaPac(proxyCfg, fallbackDirective) {
 
 async function deepScanProxyPorts(opts = {}) {
   const start = Number(opts.start) || 32768;
-  // A full 32768-60999 sweep is too slow in Chrome because the browser limits
-  // concurrent connections per host; default to the first 8k ephemeral ports
-  // and accept an explicit range for a wider scan.
-  const end = Number(opts.end) || Math.min(60999, start + 8191);
+  // The Residential forwarder allocates random ephemeral ports anywhere in
+  // 32768-60999 (41055, 36361, 44565 seen). Sweeping the whole range at once
+  // stalls Chrome's per-host connection limit, so the caller can advance in
+  // chunks; without explicit end, scan from start to 60999 within the budget.
+  const end = Number(opts.end) || 60999;
   const found = [];
   let next = start;
   const workers = 256;
@@ -2467,8 +2533,8 @@ async function deepScanProxyPorts(opts = {}) {
       try {
         const r = await fetch("http://127.0.0.1:" + port + "/",
           { method: "GET", signal: ctl.signal, redirect: "manual", cache: "no-store" });
-        const ct = r && r.headers && typeof r.headers.get === "function" ? (r.headers.get("content-type") || "") : "";
-        if (r && (r.status === 400 || r.status === 407) && !/html|json/i.test(ct)) found.push(port);
+        const cls = classifyLocalPortResponse(r);
+        if (cls.alive) found.push(port);
       } catch (e) {
         // closed port / SOCKS-only: SOCKS-only listeners are covered by the
         // known-port list (9060 etc.) instead of scanning ephemeral range.
@@ -2513,12 +2579,32 @@ async function scanLocalVpnPorts(opts = {}) {
     const candidates = new Set();
     for (const p of LOCAL_PROXY_PORTS) candidates.add(Number(p));
     for (const p of RESIDENTIAL_KNOWN_PORTS) candidates.add(Number(p));
+    for (const p of seenLocalPorts) candidates.add(Number(p));
     if (lastResidentialProxy && lastResidentialProxy.port) candidates.add(Number(lastResidentialProxy.port));
     try {
       const cached = await chrome.storage.session.get(RESIDENTIAL_PROXY_CACHE_KEY);
       if (cached && cached[RESIDENTIAL_PROXY_CACHE_KEY]) candidates.add(Number(cached[RESIDENTIAL_PROXY_CACHE_KEY]));
     } catch (e) {}
-    if (settings.proxy && Number(settings.proxy.port)) candidates.add(Number(settings.proxy.port));
+    try {
+      const seenData = await chrome.storage.local.get(SEEN_LOCAL_PORTS_KEY);
+      const arr = seenData && Array.isArray(seenData[SEEN_LOCAL_PORTS_KEY]) ? seenData[SEEN_LOCAL_PORTS_KEY] : [];
+      for (const p of arr) {
+        const n = Number(p);
+        if (Number.isFinite(n) && n >= 1024 && n <= 65535) {
+          candidates.add(n);
+          if (!seenLocalPorts.includes(n)) seenLocalPorts.push(n);
+        }
+      }
+    } catch (e) {}
+    if (settings.proxy && Number(settings.proxy.port)) {
+      candidates.add(Number(settings.proxy.port));
+    }
+    // Also include a port typed into the options form right now (before Apply),
+    // so SCAN picks up a custom port the user is trying to detect.
+    if (typeof self.__asgCurrentFormPort === "number" && self.__asgCurrentFormPort >= 1 && self.__asgCurrentFormPort <= 65535) {
+      candidates.add(self.__asgCurrentFormPort);
+    }
+    if (opts.port && Number.isFinite(Number(opts.port))) candidates.add(Number(opts.port));
     if (opts.deep) {
       const deepFound = await deepScanProxyPorts(opts.deepRange || {});
       for (const p of deepFound) candidates.add(Number(p));
@@ -2532,11 +2618,9 @@ async function scanLocalVpnPorts(opts = {}) {
       try {
         const r = await fetch("http://127.0.0.1:" + port + "/",
           { method: "GET", signal: ctl.signal, redirect: "manual", cache: "no-store" });
-        const ct = r && r.headers && typeof r.headers.get === "function" ? (r.headers.get("content-type") || "") : "";
-        if (r && (r.status === 400 || r.status === 407) && !/html|json/i.test(ct)) {
-          liveCandidates.push({ port, httpStatus: r.status, http: true });
-        } else if (r && r.status === 200 && /^text\/plain/i.test(ct)) {
-          liveCandidates.push({ port, httpStatus: r.status, http: true });
+        const cls = classifyLocalPortResponse(r);
+        if (cls.alive) {
+          liveCandidates.push({ port, httpStatus: r.status, http: true, socks: cls.socks, schemeHint: cls.scheme, family: cls.family });
         }
       } catch (e) {
         // TypeError/abort may be a SOCKS-only listener; test known SOCKS ports.
@@ -2553,21 +2637,43 @@ async function scanLocalVpnPorts(opts = {}) {
     const ports = [];
     for (const item of liveCandidates) {
       const port = item.port;
-      const schemes = item.http ? ["http", "socks5"] : ["socks5", "socks4", "http"];
+      const schemes = item.schemeHint
+        ? [item.schemeHint, ...(item.http ? ["socks5"] : ["socks4", "http"])]
+        : (item.http ? ["http", "socks5"] : ["socks5", "socks4", "http"]);
       let exit = null, usedScheme = null, latencyMs = null;
       for (const scheme of schemes) {
         const t0 = Date.now();
-        const got = await probeExitViaPac({ scheme, host: "127.0.0.1", port }, fallbackDirective);
+        const prevAuth = scanAuthTarget;
+        scanAuthTarget = { host: "127.0.0.1", port };
+        let got = null;
+        try {
+          got = await probeExitViaPac({ scheme, host: "127.0.0.1", port }, fallbackDirective);
+        } finally {
+          scanAuthTarget = prevAuth;
+        }
         if (got) { exit = got; usedScheme = scheme; latencyMs = Date.now() - t0; break; }
         // A mixed port that rejects HTTP exit probing but works via SOCKS5 is
         // covered by the next iteration; stop early only after socks5.
         if (item.http && scheme === "http") continue;
+      }
+      // Auth-protected port (407): still report it so the user can connect with
+      // saved credentials; probeExitViaPac cannot answer 407 without auth.
+      if (!exit && item.family === "auth-http") {
+        ports.push({
+          port, host: "127.0.0.1", scheme: "http", protocols: ["http"],
+          ip: null, country: null, countryName: null, city: null, region: null,
+          provider: "Authenticated local proxy (creds required)", org: null,
+          latencyMs: null, authRequired: true, isIran: false, isResidential: false,
+          timestamp: Date.now()
+        });
+        continue;
       }
       if (!exit) continue;
       const provider = classifyProxyProvider({
         org: exit.org, isp: exit.isp, domain: exit.domain,
         connType: exit.connType, hostname: exit.hostname
       }, port);
+      rememberSeenLocalPort(port);
       ports.push({
         port,
         host: "127.0.0.1",
@@ -2581,6 +2687,8 @@ async function scanLocalVpnPorts(opts = {}) {
         provider,
         org: exit.isp || exit.org || null,
         latencyMs,
+        authRequired: item.family === "auth-http",
+        family: item.family || null,
         isIran: exit.countryCode === "IR",
         isResidential: /Residential/i.test(provider),
         timestamp: Date.now()
@@ -3160,6 +3268,30 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
         // Keep the in-memory settings in step with the persisted proxy so the
         // PAC and the route key built below use the live Residential endpoint.
         settings = { ...settings, proxy: { ...proxy } };
+      }
+    } catch (e) {}
+  }
+
+  // Auto-correct a plaintext local HTTP proxy whose saved scheme is "https":
+  // Chrome's PAC "HTTPS host:port" does a TLS handshake TO the proxy itself,
+  // which a plaintext local listener (Arman/Vista/sing-box/Residential) rejects.
+  // If the loopback port responds as a plain HTTP proxy, rewrite the scheme to
+  // "http" so a manually entered custom port works without the user guessing.
+  if (enabled && tunnelMode === "proxy" && proxy && String(proxy.scheme || "").toLowerCase() === "https") {
+    try {
+      const h = String(proxy.host || "").trim().toLowerCase();
+      const p = Number(proxy.port);
+      if ((h === "127.0.0.1" || h === "localhost" || h === "::1") && p >= 1 && p <= 65535) {
+        const cls = await probePortAnyProxy(p, 450);
+        if (cls && cls.alive && cls.http) {
+          proxy = { ...proxy, scheme: "http" };
+          settings = { ...settings, proxy };
+          try {
+            const updated = { ...settings, proxy };
+            selfSettingsWriteAt = Date.now();
+            await chrome.storage.local.set({ [SETTINGS_KEY]: updated });
+          } catch (e) {}
+        }
       }
     } catch (e) {}
   }
@@ -4773,7 +4905,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           break;
         }
         case "SCAN_VPN_PORTS": {
-          const result = await scanLocalVpnPorts({ deep: msg.deep === true, deepRange: msg.deepRange || null });
+          const result = await scanLocalVpnPorts({ deep: msg.deep === true, deepRange: msg.deepRange || null, port: msg.port || null });
           sendResponse(result);
           break;
         }
@@ -5203,7 +5335,9 @@ if (chrome.webRequest && chrome.webRequest.onAuthRequired &&
           const chal = details.challenger || {};
           const norm = (h) => String(h == null ? "" : h).replace(/^\[|\]$/g, "").toLowerCase();
           if (!chal.host || !chal.port) { callback({}); return; }
-          if (norm(chal.host) !== norm(p.host) || Number(chal.port) !== Number(p.port)) { callback({}); return; }
+          const matchSaved = norm(chal.host) === norm(p.host) && Number(chal.port) === Number(p.port);
+          const matchScan = !!(scanAuthTarget && norm(chal.host) === norm(scanAuthTarget.host) && Number(chal.port) === Number(scanAuthTarget.port));
+          if (!matchSaved && !matchScan) { callback({}); return; }
           callback({ authCredentials: { username: String(p.username), password: String(p.password || "") } });
         } catch (e) {
           try { callback({}); } catch (e2) {}
@@ -5496,6 +5630,10 @@ function __hooks() {
     rememberQuickSpoofCfg,
     detectResidentialProxyPort,
     probePortHttpProxy,
+    probePortAnyProxy,
+    classifyLocalPortResponse,
+    probeExitViaPac,
+    deepScanProxyPorts,
     scanLocalVpnPorts,
     classifyProxyProvider,
     pacDirectiveForProxy,

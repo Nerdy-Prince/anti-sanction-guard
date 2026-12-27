@@ -583,7 +583,7 @@
       main.className = "vpn-port-main";
       const title = document.createElement("span");
       title.className = "vpn-port-title";
-      title.textContent = `:${p.port}  ${String(p.scheme || "http").toUpperCase()}  ${p.country || "??"}`;
+      title.textContent = `:${p.port}  ${String(p.scheme || "http").toUpperCase()}  ${p.country || (p.authRequired ? "AUTH" : "??")}`;
       const meta = document.createElement("span");
       meta.className = "vpn-port-meta";
       meta.textContent = [
@@ -598,7 +598,7 @@
 
       const badge = document.createElement("span");
       badge.className = "vpn-port-tag";
-      badge.textContent = p.isResidential ? "RESIDENTIAL" : (p.isIran ? "IR" : "VPN");
+      badge.textContent = p.authRequired ? "AUTH" : (p.isResidential ? "RESIDENTIAL" : (p.isIran ? "IR" : "VPN"));
 
       const btn = document.createElement("button");
       btn.type = "button";
@@ -640,7 +640,8 @@
       ? "Deep scanning local ports 32768–60999 and probing exits…"
       : "Scanning local VPN ports and probing exit country/provider…";
     try {
-      const r = await chrome.runtime.sendMessage({ type: "SCAN_VPN_PORTS", deep: deep === true });
+      const typedPort = parseInt(els.port.value, 10) || null;
+      const r = await chrome.runtime.sendMessage({ type: "SCAN_VPN_PORTS", deep: deep === true, port: typedPort });
       if (!r || !r.ok) {
         els.scanVpnStatus.textContent = "Scan failed: " + ((r && r.error) || "no response");
         renderVpnPorts([]);
