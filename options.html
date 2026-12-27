@@ -227,8 +227,13 @@
               </div>
               <div class="ctrl">
                 <span class="ctrl-label">PORT</span>
-                <input type="number" class="field-input" id="optPort" placeholder="10808" min="1" max="65535">
+                <input type="text" inputmode="numeric" pattern="[0-9]*" class="field-input" id="optPort" placeholder="10808" aria-describedby="optPortError">
+                <span class="ctrl-hint" id="optPortError" role="alert" hidden></span>
               </div>
+            </div>
+            <div class="ctrl">
+              <span class="ctrl-label">SELECTED ROUTE</span>
+              <span class="ctrl-state" id="optRouteSummary" role="status" aria-live="polite">—</span>
             </div>
 
             <div class="ctrl">
@@ -242,9 +247,11 @@
             <div class="ctrl">
               <span class="ctrl-label">SYSTEM VPN PORT SCANNER</span>
               <div class="ctrl-line">
+                <button class="btn btn-mini" id="optCheckTypedPort" type="button">CHECK TYPED PORT</button>
                 <button class="btn btn-mini" id="optScanVpnPorts" type="button">SCAN VPN PORTS</button>
                 <button class="btn btn-mini" id="optScanVpnPortsDeep" type="button">DEEP SCAN</button>
-                <span class="ctrl-hint" id="optScanVpnStatus" role="status" aria-live="polite">پورت‌های محلی فعال (HTTP / SOCKS5 / mixed) را پیدا می‌کند، کشور و پروایدر خروجی هرکدام را می‌سنجد و برای اتصال نشان می‌دهد.</span>
+                <button class="btn btn-mini" id="optForgetPorts" type="button">FORGET SEEN PORTS</button>
+                <span class="ctrl-hint" id="optScanVpnStatus" role="status" aria-live="polite">پورت‌های رایج/سفارشی/سابقه را بدون تغییر مسیر فعال فهرست می‌کند. تأیید کشور و پروایدر پس از CONNECT انجام می‌شود؛ اسکن عمیق اختیاری است.</span>
               </div>
               <div id="optVpnPortList" class="vpn-port-list" hidden></div>
             </div>

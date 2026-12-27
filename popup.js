@@ -293,7 +293,8 @@ function render(r) {
   const [txt, cls] = STATE_TEXT[state] || STATE_TEXT.unknown;
   const pill = $("statusPill");
   pill.className = `chip ${cls}`;
-  $("statusText").textContent = txt;
+  const routeText = r.routePending ? " · در حال تأیید مسیر جدید" : (r.routeVerifiedAt ? " · مسیر تأییدشده" : "");
+  $("statusText").textContent = txt + routeText + (r.lastProbeError ? ` · ${r.lastProbeError}` : "");
 
   // Toggle label
   const toggleLabel = $("toggleLabel");
@@ -335,7 +336,7 @@ function render(r) {
   }
 
   // KPIs
-  $("exitIp").textContent = r.exitIp || "—";
+  $("exitIp").textContent = r.routePending ? "VERIFYING…" : (r.exitIp || "—");
   $("latency").textContent = typeof r.latencyMs === "number" ? `${r.latencyMs} ms` : "—";
   $("tz").textContent = r.exitTimezone || "—";
   $("lang").textContent = r.exitLanguage || "—";

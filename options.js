@@ -31,6 +31,10 @@
     scanVpnPortsDeep: document.getElementById("optScanVpnPortsDeep"),
     scanVpnStatus: document.getElementById("optScanVpnStatus"),
     vpnPortList: document.getElementById("optVpnPortList"),
+    checkTypedPort: document.getElementById("optCheckTypedPort"),
+    forgetPorts: document.getElementById("optForgetPorts"),
+    portError: document.getElementById("optPortError"),
+    routeSummary: document.getElementById("optRouteSummary"),
 
     // Spoofing
     autoProfile: document.getElementById("optAutoProfile"),
@@ -146,6 +150,7 @@
   }
 
   // ─── Apply Config to UI ───
+  let formDirty = false;
   function applyConfigToUI(cfg) {
     const p = cfg.proxy || {};
     const s = cfg.spoof || {};
@@ -159,13 +164,16 @@
     updateSwitchLabel(els.enabledLabel, cfg.enabled !== false);
     updateSwitchLabel(els.vpnAdaptLabel, cfg.vpnAutoAdapt !== false);
 
-    // Proxy
-    els.scheme.value = p.scheme || "socks5";
-    els.host.value = p.host || "127.0.0.1";
-    els.port.value = p.port || 10808;
-    els.user.value = p.username || "";
-    els.pass.value = p.password || "";
-    els.bypass.value = (p.bypass || []).join("\n");
+    // Proxy: keep an unsaved edit in place when a background runtime refresh
+    // arrives; only overwrite after an explicit save/reload.
+    if (!formDirty) {
+      els.scheme.value = p.scheme || "socks5";
+      els.host.value = p.host || "127.0.0.1";
+      els.port.value = p.port || 10808;
+      els.user.value = p.username || "";
+      els.pass.value = p.password || "";
+      els.bypass.value = (p.bypass || []).join("\n");
+    }
 
     // Spoofing
     els.autoProfile.checked = s.autoProfile !== false;
@@ -367,16 +375,40 @@
   }
 
   // ─── Collect UI to Config ───
+  function parseStrictPort(raw) {
+    const s = String(raw == null ? "" : raw).trim();
+    if (!/^[0-9]+$/.test(s)) return null;
+    const n = Number(s);
+    return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
+  }
+  function parseStrictHost(raw) {
+    const h = String(raw == null ? "" : raw).trim();
+    return /^([a-z0-9.-]+|\[[0-9a-f:]+\])$/i.test(h) ? h.toLowerCase() : null;
+  }
+  function validateFormProxy() {
+    const port = parseStrictPort(els.port.value);
+    const host = parseStrictHost(els.host.value);
+    let err = "";
+    if (!host) err = "HOST معتبر وارد کنید (نام یا IP، بدون مسیر).";
+    else if (port === null) err = "PORT باید عدد صحیح بین 1 تا 65535 باشد.";
+    if (els.portError) els.portError.textContent = err;
+    if (els.portError) els.portError.hidden = !err;
+    return err ? { ok: false, error: err } : { ok: true, host, port };
+  }
   function collectConfig() {
+    const checked = validateFormProxy();
+    const port = checked.ok ? checked.port : parseStrictPort(els.port.value);
+    const host = checked.ok ? checked.host : els.host.value.trim();
     return {
       enabled: els.enabled.checked,
       vpnAutoAdapt: els.vpnAutoAdapt.checked,
       proxy: {
         scheme: els.scheme.value,
-        host: els.host.value.trim(),
-        port: parseInt(els.port.value, 10) || 10808,
-        username: els.user.value.trim() || undefined,
-        password: els.pass.value || undefined,
+        host,
+        port,
+        username: els.user.value.trim(),
+        password: els.pass.value || "",
+        pinned: true,
         bypass: els.bypass.value
           .split("\n")
           .map(l => l.trim())
@@ -425,10 +457,12 @@
   // ─── Save Config ───
   async function saveConfig(cfg) {
     try {
+      formDirty = false;
       const response = await chrome.runtime.sendMessage({ type: "SET_CONFIG", cfg });
       if (response && response.ok) {
-        showToast("Config applied", "ok");
-        loadConfig(); // Refresh UI with runtime data
+        showToast("Saved; applying selected route, verifying exit…", "info");
+        await loadConfig();
+        if (els.scanVpnStatus) els.scanVpnStatus.textContent = "تنظیمات ذخیره و مسیر اعمال شد؛ تأیید خروج در حال انجام است.";
         return true;
       } else {
         throw new Error(response?.error || "Unknown error");
@@ -471,7 +505,17 @@
     setReadout(els.tunnelState, formatTunnelState(runtime.tunnelState),
       runtime.tunnelState === "up" ? "ok" : runtime.tunnelState === "down" ? "bad" : "warn");
 
-    setReadout(els.exitCountry, runtime.exitCountry || "—", "ok");
+    if (els.routeSummary) {
+      const p = (currentCfg && currentCfg.proxy) || {};
+      const selected = `${String(p.scheme || "?").toUpperCase()} ${p.host || "?"}:${p.port || "?"}`;
+      const state = runtime.tunnelState || "unknown";
+      const verifiedAt = runtime.routeVerifiedAt ? new Date(runtime.routeVerifiedAt).toLocaleTimeString("en-GB") : "—";
+      const why = runtime.lastProbeError ? ` · ${runtime.lastProbeError}` : "";
+      els.routeSummary.textContent = state === "up"
+        ? `مسیر انتخاب‌شده: ${selected} · تأیید خروج: ${runtime.exitCountry || "?"} (${verifiedAt})`
+        : `مسیر انتخاب‌شده: ${selected} · وضعیت: ${formatTunnelState(state)}${why}`;
+    }
+    setReadout(els.exitCountry, runtime.exitCountry || "—", runtime.exitCountry ? "ok" : "muted");
 
     setReadout(els.profileMatch, runtime.profileMatched === true ? "MATCHED" : "PENDING",
       runtime.profileMatched === true ? "ok" : "warn");
@@ -566,7 +610,12 @@
     }
   }
 
-  // ─── System VPN port scanner (country + provider per local proxy port) ───
+  // ─── Local port inventory / scanner (no automatic route change) ───
+  const STATUS_TEXT = {
+    discovered: "پروکسی محلی پاسخ داد؛ خروج فقط پس از CONNECT تأیید می‌شود",
+    "auth-required": "نیازمند اعتبارنامه (407) — پروتکل خروج تأیید نشده",
+    unverified: "پاسخ HTTP نداد — ممکن است SOCKS باشد یا سرویس در دسترس نباشد",
+  };
   function renderVpnPorts(ports) {
     if (!els.vpnPortList) return;
     els.vpnPortList.textContent = "";
@@ -578,32 +627,29 @@
     ports.forEach((p) => {
       const row = document.createElement("div");
       row.className = "vpn-port-row";
-
       const main = document.createElement("div");
       main.className = "vpn-port-main";
       const title = document.createElement("span");
       title.className = "vpn-port-title";
-      title.textContent = `:${p.port}  ${String(p.scheme || "http").toUpperCase()}  ${p.country || (p.authRequired ? "AUTH" : "??")}`;
+      const proto = Array.isArray(p.protocols) && p.protocols.length ? p.protocols.join("/").toUpperCase() : String(p.scheme || "?").toUpperCase() + " (unverified)";
+      title.textContent = `:${p.port}  ${proto}  ${p.status === "auth-required" ? "AUTH REQUIRED" : p.status === "discovered" ? "LOCAL LISTENER" : "UNVERIFIED"}`;
       const meta = document.createElement("span");
       meta.className = "vpn-port-meta";
       meta.textContent = [
-        p.provider || "Unknown provider",
-        p.city || p.countryName || "",
-        p.ip || "",
-        (p.org && p.org !== p.provider) ? p.org : "",
-        typeof p.latencyMs === "number" ? p.latencyMs + "ms" : "",
-        (p.isIran ? "IRAN EXIT" : "")
+        p.softwareHint || p.provider || "هویت نرم‌افزار نامشخص",
+        p.source ? "منبع: " + p.source : "",
+        p.country ? `کشور خروج: ${p.country}` : "کشور خروج: پس از اتصال",
+        STATUS_TEXT[p.status] || ""
       ].filter(Boolean).join(" · ");
       main.append(title, meta);
-
       const badge = document.createElement("span");
       badge.className = "vpn-port-tag";
-      badge.textContent = p.authRequired ? "AUTH" : (p.isResidential ? "RESIDENTIAL" : (p.isIran ? "IR" : "VPN"));
-
+      badge.textContent = p.status === "auth-required" ? "AUTH" : (p.verified ? "VERIFIED" : "CANDIDATE");
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn btn-mini vpn-port-btn";
       btn.textContent = "CONNECT";
+      btn.setAttribute("aria-label", `اتصال به پورت ${p.port}`);
       btn.addEventListener("click", async () => {
         els.scheme.value = p.scheme || "http";
         els.host.value = p.host || "127.0.0.1";
@@ -619,47 +665,56 @@
         cfg.proxy.pinned = true;
         if (els.tunnelModeProxy) cfg.tunnel.mode = "proxy";
         const ok = await saveConfig(cfg);
-        if (ok) {
-          if (els.scanVpnStatus) {
-            els.scanVpnStatus.textContent = `Connected to :${p.port} (${p.scheme || "http"}) — ${p.country || "?"} / ${p.provider || "unknown"}`;
-          }
-          showToast(`Connected via :${p.port} (${p.country || "?"})`, "ok");
+        if (ok && els.scanVpnStatus) {
+          els.scanVpnStatus.textContent = `انتخاب شد: پورت ${p.port} (${p.scheme || "http"}) — نتیجهٔ واقعی خروج در نوار مسیر دیده می‌شود.`;
         }
       });
-
       row.append(main, badge, btn);
       els.vpnPortList.appendChild(row);
     });
   }
 
-  async function scanVpnPorts(deep) {
+  function setScanBusy(busy) {
+    if (els.scanVpnPorts) els.scanVpnPorts.disabled = busy;
+    if (els.scanVpnPortsDeep) els.scanVpnPortsDeep.disabled = busy;
+    if (els.checkTypedPort) els.checkTypedPort.disabled = busy;
+  }
+
+  async function scanVpnPorts(deep, onlyTyped) {
     if (!els.scanVpnStatus) return;
-    if (els.scanVpnPorts) els.scanVpnPorts.disabled = true;
-    if (els.scanVpnPortsDeep) els.scanVpnPortsDeep.disabled = true;
-    els.scanVpnStatus.textContent = deep
-      ? "Deep scanning local ports 32768–60999 and probing exits…"
-      : "Scanning local VPN ports and probing exit country/provider…";
+    const checked = validateFormProxy();
+    if ((onlyTyped || deep) && !checked.ok && onlyTyped) {
+      els.scanVpnStatus.textContent = checked.error;
+      renderVpnPorts([]);
+      return;
+    }
+    setScanBusy(true);
+    els.scanVpnStatus.textContent = onlyTyped
+      ? `در حال بررسی پورت ${checked.port} بدون تغییر مسیر فعال…`
+      : deep ? "اسکن عمیق اختیاری پورت‌های محلی؛ مسیر فعال تغییر نمی‌کند…" : "بررسی فهرست محدود پورت‌های محلی؛ مسیر فعال تغییر نمی‌کند…";
     try {
-      const typedPort = parseInt(els.port.value, 10) || null;
-      const r = await chrome.runtime.sendMessage({ type: "SCAN_VPN_PORTS", deep: deep === true, port: typedPort });
+      const msg = { type: "SCAN_VPN_PORTS", deep: deep === true, port: checked.ok ? checked.port : null };
+      if (onlyTyped) { msg.onlyPort = true; msg.scheme = els.scheme.value; }
+      const r = await chrome.runtime.sendMessage(msg);
       if (!r || !r.ok) {
-        els.scanVpnStatus.textContent = "Scan failed: " + ((r && r.error) || "no response");
+        els.scanVpnStatus.textContent = r && r.error ? r.error : "بررسی پورت ناموفق بود (پاسخ معتبری از افزونه نرسید).";
         renderVpnPorts([]);
         return;
       }
       const ports = r.ports || [];
       if (!ports.length) {
-        els.scanVpnStatus.textContent = "No working proxy/VPN port found. Make sure your VPN client is running.";
+        els.scanVpnStatus.textContent = onlyTyped
+          ? "پروکسی محلی روی این پورت پاسخ نداد؛ روشن بودن کلاینت، شمارهٔ پورت و پروتکل را بررسی کنید."
+          : "در فهرست اولیه پاسخ پروکسی محلی دیده نشد؛ پورت واقعی کلاینت را وارد و CHECK TYPED PORT را بزنید، یا اگر فهرست کامل‌تر می‌خواهید Deep Scan را اجرا کنید.";
         renderVpnPorts([]);
         return;
       }
-      els.scanVpnStatus.textContent = `${ports.length} port(s) found in ${Math.round((r.tookMs || 0) / 100) / 10}s — choose one and press CONNECT.`;
+      els.scanVpnStatus.textContent = `${ports.length} مورد در ${Math.round((r.tookMs || 0) / 100) / 10}s · فقط پروتکل تأییدشده نمایش داده می‌شود؛ کشور و خروج پس از CONNECT سنجیده می‌شود.`;
       renderVpnPorts(ports);
     } catch (e) {
-      els.scanVpnStatus.textContent = "Scan failed: " + (e && e.message ? e.message : e);
+      els.scanVpnStatus.textContent = "بررسی پورت ناموفق بود: " + (e && e.message ? e.message : e);
     } finally {
-      if (els.scanVpnPorts) els.scanVpnPorts.disabled = false;
-      if (els.scanVpnPortsDeep) els.scanVpnPortsDeep.disabled = false;
+      setScanBusy(false);
     }
   }
 
@@ -689,8 +744,30 @@
     els.killSwitch.addEventListener("change", () => updateSwitchLabel(els.killSwitchLabel, els.killSwitch.checked));
     els.notify.addEventListener("change", () => updateSwitchLabel(els.notifyLabel, els.notify.checked));
 
+    // Mark manual form edits dirty; never auto-connect on partial typing.
+    const markDirty = () => { formDirty = true; };
+    [els.scheme, els.host, els.port, els.user, els.pass, els.bypass].forEach((el) => {
+      if (!el) return;
+      el.addEventListener("input", markDirty);
+      el.addEventListener("change", markDirty);
+    });
+    [els.host, els.port].forEach((el) => {
+      if (!el) return;
+      el.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          els.btnApply.click();
+        }
+      });
+    });
     // Actions
     els.btnApply.addEventListener("click", async () => {
+      const checked = validateFormProxy();
+      if (!checked.ok) {
+        showToast(checked.error, "err");
+        if (els.portError) els.portError.focus && els.portError.focus();
+        return;
+      }
       const cfg = collectConfig();
       cfg.proxy.pinned = true;
       await saveConfig(cfg);
@@ -699,8 +776,17 @@
     els.btnReset.addEventListener("click", resetConfig);
     els.btnTest.addEventListener("click", testFingerprint);
     if (els.scanProxy) els.scanProxy.addEventListener("click", scanLocalProxy);
-    if (els.scanVpnPorts) els.scanVpnPorts.addEventListener("click", () => scanVpnPorts(false));
-    if (els.scanVpnPortsDeep) els.scanVpnPortsDeep.addEventListener("click", () => scanVpnPorts(true));
+    if (els.scanVpnPorts) els.scanVpnPorts.addEventListener("click", () => scanVpnPorts(false, false));
+    if (els.scanVpnPortsDeep) els.scanVpnPortsDeep.addEventListener("click", () => scanVpnPorts(true, false));
+    if (els.checkTypedPort) els.checkTypedPort.addEventListener("click", () => scanVpnPorts(false, true));
+    if (els.forgetPorts) els.forgetPorts.addEventListener("click", async () => {
+      try {
+        await chrome.runtime.sendMessage({ type: "FORGET_LOCAL_PORTS" });
+        if (els.scanVpnStatus) els.scanVpnStatus.textContent = "سابقهٔ پورت‌های محلی پاک شد.";
+      } catch (e) {
+        if (els.scanVpnStatus) els.scanVpnStatus.textContent = "پاک‌کردن سابقه ناموفق بود.";
+      }
+    });
 
     // Protection level
     if (els.btnSoften) els.btnSoften.addEventListener("click", softenHost);

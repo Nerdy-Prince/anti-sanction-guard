@@ -1629,9 +1629,8 @@ async function main() {
 
   console.log("port scanner custom port + scheme correction");
   {
-    // scanLocalVpnPorts must include an explicit custom port passed from the
-    // options form (even if it was never seen before).
     const prevFetch = ctx.fetch;
+    const proxyBefore = JSON.stringify(env.getProxy());
     ctx.fetch = async (url) => {
       const u = String(url);
       if (u === "http://127.0.0.1:45678/") {
@@ -1647,31 +1646,193 @@ async function main() {
     ok(res.ports.some((p) => p.port === 45678 && p.scheme === "http"),
       "custom typed port 45678 is detected and listed with http scheme");
     ok(Date.now() - t0 < 5000, "non-deep scan with custom port stays fast");
+    ok(JSON.stringify(env.getProxy()) === proxyBefore && res.restoredActiveRoute === false,
+      "port scan never rewrites the active browser proxy route");
+    const p45678 = res.ports.find((p) => p.port === 45678);
+    ok(p45678 && p45678.protocols.length === 1 && p45678.protocols[0] === "http",
+      "HTTP listener is not advertised as SOCKS5 without proof");
 
-    // When a plaintext loopback proxy is saved with scheme "https", applyAll
-    // must auto-correct it to "http" instead of installing a broken HTTPS PAC.
     env.store.settings = {
       ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS)),
       enabled: true,
       tunnel: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.tunnel)), mode: "proxy" },
       proxy: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.proxy)), scheme: "https", host: "127.0.0.1", port: 45678, pinned: true }
     };
+    env.store.runtime = { ...(env.store.runtime || {}), exitRouteKey: "old", tunnelState: "warmup", failCount: 0 };
     ctx.fetch = async (url) => {
       const u = String(url);
       if (u === "http://127.0.0.1:45678/") {
         return { ok: false, status: 400, headers: { get: () => "text/plain; charset=utf-8" } };
       }
+      if (u.indexOf("127.0.0.1:") !== -1) throw new Error("ECONNREFUSED");
       return prevFetch(url);
     };
     await hooks.applyAll(env.store.settings, "patch");
     await tick();
     ctx.fetch = prevFetch;
     const savedProxy = (await hooks.getSettings()).proxy;
-    ok(savedProxy.scheme === "http", "plaintext loopback port saved as https is auto-corrected to http (got " + savedProxy.scheme + ")");
+    ok(savedProxy.scheme === "https", "explicit https scheme is preserved (no silent downgrade)");
     const pac2 = env.getProxy();
-    ok(pac2 && pac2.mode === "pac_script" && pac2.pacScript.data.indexOf("PROXY 127.0.0.1:45678") !== -1 &&
-      pac2.pacScript.data.indexOf("HTTPS 127.0.0.1:45678") === -1,
-      "PAC uses PROXY keyword after auto-correction");
+    ok(pac2 && pac2.mode === "pac_script" && pac2.pacScript.data.indexOf("HTTPS 127.0.0.1:45678") !== -1,
+      "PAC uses HTTPS keyword for explicit https proxy");
+
+    env.store.settings = {
+      ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS)),
+      enabled: true,
+      tunnel: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.tunnel)), mode: "proxy" },
+      proxy: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.proxy)), scheme: "http", host: "127.0.0.1", port: 37725, pinned: true }
+    };
+    env.store.runtime = { ...(env.store.runtime || {}), exitRouteKey: "old", tunnelState: "warmup", failCount: 0 };
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u === "http://127.0.0.1:37725/") return { ok: false, status: 407, headers: { get: (k) => k === "proxy-authenticate" ? "Basic realm=\"Arman VPN\"" : "text/plain" } };
+      if (u === "http://127.0.0.1:44023/") return { ok: false, status: 400, headers: { get: () => "" } };
+      if (u.indexOf("127.0.0.1:") !== -1) throw new Error("ECONNREFUSED");
+      return prevFetch(url);
+    };
+    await hooks.applyAll(env.store.settings, "patch");
+    await tick();
+    ctx.fetch = prevFetch;
+    const pinnedProxy = (await hooks.getSettings()).proxy;
+    const pac3 = env.getProxy();
+    ok(pinnedProxy.port === 37725 && pinnedProxy.host === "127.0.0.1",
+      "pinned auth port 37725 is preserved instead of overwritten by internal service 44023");
+    ok(pac3 && pac3.pacScript && pac3.pacScript.data.indexOf("PROXY 127.0.0.1:37725") !== -1 &&
+      pac3.pacScript.data.indexOf("44023") === -1,
+      "PAC stays on the selected port 37725 and never contains unrelated port 44023");
+
+    ok(hooks.isResidentialProxyResponse({ status: 407 }) === false,
+      "407 is authentication evidence, not Residential product identity");
+    ok(hooks.isResidentialProxyResponse({ status: 200, headers: { get: () => "text/plain" } }) === false,
+      "generic plain 200 is not a Residential product identity");
+    ok(hooks.isResidentialProxyResponse({ status: 400, headers: { get: () => "" } }) === true,
+      "bare 400 remains a forwarder candidate signature only");
+  }
+
+  console.log("custom SOCKS port and authentication-only rows");
+  {
+    const prevFetch = ctx.fetch;
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u.startsWith("http://127.0.0.1:")) throw new Error("EOF: not an HTTP listener");
+      return prevFetch(url);
+    };
+    const res = await hooks.scanLocalVpnPorts({ port: 45679, onlyPort: true, scheme: "socks5" });
+    ctx.fetch = prevFetch;
+    const hit = res.ports && res.ports.find((p) => p.port === 45679);
+    ok(!!hit && hit.status === "unverified" && hit.scheme === "socks5",
+      "a custom SOCKS candidate is not discarded just because HTTP fetch fails");
+    ok(!!hit && hit.source === "entered port" && hit.verified === false,
+      "scan reports source and keeps exit verification for CONNECT");
+
+    const prevFetch2 = ctx.fetch;
+    ctx.fetch = async (url) => {
+      const u = String(url);
+      if (u === "http://127.0.0.1:45680/") {
+        return { ok: false, status: 407, headers: { get: (k) => k === "proxy-authenticate" ? "Basic realm=\"Test\"" : "text/plain" } };
+      }
+      return prevFetch2(url);
+    };
+    const res2 = await hooks.scanLocalVpnPorts({ port: 45680, onlyPort: true, scheme: "http" });
+    ctx.fetch = prevFetch2;
+    const h2 = res2.ports && res2.ports.find((p) => p.port === 45680);
+    ok(!!h2 && h2.status === "auth-required" && h2.authRequired === true && h2.verified === false,
+      "407 is shown as credential-required, not verified or branded");
+    ok(!!h2 && h2.protocols.length === 0, "auth-only row does not claim a confirmed end-to-end protocol");
+  }
+
+  console.log("immediate route apply and late stale result cancellation");
+  {
+    env.store.settings = {
+      ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS)),
+      enabled: true,
+      tunnel: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.tunnel)), mode: "proxy" },
+      proxy: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.proxy)), scheme: "http", host: "127.0.0.1", port: 11810, pinned: true }
+    };
+    env.store.runtime = { ...(env.store.runtime || {}), exitRouteKey: "old", tunnelState: "warmup", failCount: 0 };
+    const t0 = Date.now();
+    const merged = await hooks.patchSettings({ proxy: { scheme: "http", host: "127.0.0.1", port: 10810, pinned: true } });
+    const took = Date.now() - t0;
+    ok(merged.proxy.port === 10810, "patchSettings saves the newly entered port");
+    ok(took < 200, "patchSettings acknowledges after PAC install without waiting for remote probe (got " + took + " ms)");
+    const pnow = env.getProxy();
+    ok(pnow && pnow.mode === "pac_script" && pnow.pacScript.data.indexOf("PROXY 127.0.0.1:10810") !== -1,
+      "new port is installed into PAC immediately");
+  }
+
+  console.log("new port cancels an in-flight old-route probe");
+  {
+    const prevFetch = ctx.fetch;
+    let releaseHung;
+    const hung = new Promise((r) => { releaseHung = r; });
+    let hungSignal;
+    const signals = [];
+    env.store.settings = {
+      ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS)),
+      enabled: true,
+      tunnel: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.tunnel)), mode: "proxy" },
+      proxy: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.proxy)), scheme: "http", host: "127.0.0.1", port: 11810, pinned: true }
+    };
+    env.store.runtime = { ...(env.store.runtime || {}), exitRouteKey: null, tunnelState: "warmup", failCount: 0, routePending: true };
+    ctx.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u.indexOf("ipwho.is") !== -1 || u.indexOf("ipinfo.io") !== -1 || u.indexOf("api.ip.sb") !== -1) {
+        if (opts && opts.signal) {
+          hungSignal = opts.signal;
+          signals.push(opts.signal);
+          await new Promise((resolve) => {
+            if (opts.signal.aborted) { resolve(); return; }
+            const id = setInterval(() => { if (opts.signal.aborted) { clearInterval(id); resolve(); } }, 5);
+            setTimeout(() => { clearInterval(id); resolve(); }, 2000);
+          });
+          throw new Error("AbortError");
+        }
+      }
+      if (u.indexOf("127.0.0.1:") !== -1) return { ok: false, status: 400, headers: { get: () => "text/plain" } };
+      return prevFetch(url);
+    };
+    const inFlight = hooks.probeCycle();
+    await tick();
+    await new Promise((r) => setTimeout(r, 35));
+    const t0 = Date.now();
+    const firstSignal = [];
+    // capture first stub signal (old probe) separately from new verification probe
+    await hooks.patchSettings({ proxy: { scheme: "http", host: "127.0.0.1", port: 10810, pinned: true } });
+    const took = Date.now() - t0;
+    ok(took < 300, "new port save is not blocked behind a slow old-route probe (got " + took + " ms)");
+    ok(signals.length > 0 && signals.some((sig) => sig.aborted === true), "old-route probe is cancelled when route generation changes");
+    releaseHung();
+    await inFlight.catch(() => {});
+    ctx.fetch = prevFetch;
+  }
+
+  console.log("failed selected proxy clears stale exit identity and status");
+  {
+    const prevFetch = ctx.fetch;
+    env.store.settings = {
+      ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS)),
+      enabled: true,
+      tunnel: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.tunnel)), mode: "proxy" },
+      proxy: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.proxy)), scheme: "http", host: "127.0.0.1", port: 39975, pinned: true }
+    };
+    env.store.runtime = {
+      ...(env.store.runtime || {}),
+      tunnelState: "up", exitRouteKey: "on|proxy|auto|http|127.0.0.1|11810",
+      exitIp: EXIT_IP, exitCountry: "JP", failCount: 0, routePending: true
+    };
+    ctx.fetch = async (url) => {
+      if (String(url).indexOf("127.0.0.1:") !== -1) throw new Error("ECONNREFUSED");
+      throw new Error("net::ERR_PROXY_CONNECTION_FAILED");
+    };
+    await hooks.applyAll(env.store.settings, "set-config", null, { routePending: true }, true);
+    await tick();
+    let failedRt = await hooks.getRuntime();
+    ok(failedRt.tunnelState === "warmup", "failed selected proxy is not reported up (got " + failedRt.tunnelState + ")");
+    ok(!failedRt.exitRouteKey && !failedRt.exitCountry && !failedRt.exitIp,
+      "failed selected proxy clears stale old-route exit key/ip/country");
+    ok(failedRt.selectedRouteKey === "on|proxy|auto|http|127.0.0.1|39975",
+      "failed selected proxy records the new selected route key");
+    ctx.fetch = prevFetch;
   }
 
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");
