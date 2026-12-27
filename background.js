@@ -1224,10 +1224,20 @@ const VPN_NAME_PATTERNS = [
 // RFC 1918 private space - a home router on 10.8.x.x was misreported as a VPN
 // adapter on every single apply.
 const VPN_ADDRESS_PREFIXES = ["198.18.", "198.19."];
-// Triggers that must observe the live network instead of the cache.
+// Triggers that must observe the live network instead of the cache. A mode
+// switch between system and proxy changes the route key and is detected from
+// the route change itself (see applyAllInner), so ordinary non-route patches
+// keep using the healthy cached exit for an instant toggle.
 const VPN_FRESH_TRIGGERS = new Set([
   "startup", "install", "update", "vpn-change", "vpn-exit-change", "geo-refresh", "manual-apply"
 ]);
+// Route-mode switches (system <-> proxy) are the most common user action and
+// must never queue a duplicate apply or wait on the 6 s full probe. Coalesce
+// window for the storage.onChanged echo of our own settings write, and the
+// lean probe budget used while applying a mode/settings change.
+const SELF_SETTINGS_ECHO_MS = 400;
+let selfSettingsWriteAt = 0;
+const MODE_SWITCH_PROBE_TIMEOUT_MS = 1800;
 
 // Last measured exit and when it was measured, for instant re-application.
 let lastKnownVPNExit = null;
@@ -2044,12 +2054,248 @@ async function proxyOwnedByUs(settings, rt) {
 
 
 
+// Last spoof config delivered to a frame, keyed by host. inject-loader.js
+// asks for it synchronously at document_start so page scripts cannot run
+// before the MAIN-world spoof is installed (Muse's region/timezone checks read
+// navigator.language and Intl.DateTimeFormat during first paint). The cache is
+// refreshed on every apply/broadcast and falls back to a fresh computeSiteCfg
+// when a new host arrives.
+let quickSpoofCfsCache = new Map(); // host -> { cfg, at }
+function buildQuickSpoofCfg(host, settings, rt, installId) {
+  const h = String(host || "").toLowerCase();
+  const measuredExit = (rt && rt.measuredExit) || (rt && rt.exitIp ? { ip: rt.exitIp, countryCode: rt.exitCountry } : null);
+  const profile = effectiveProfile(settings, measuredExit, installId);
+  const siteCfg = computeSiteCfg(h, settings, rt);
+  return {
+    enabled: settings.enabled !== false,
+    autoProfile: settings.spoof?.autoProfile !== false,
+    timezone: siteCfg.timezone,
+    language: siteCfg.language,
+    languages: siteCfg.languages || buildLanguages(siteCfg.language),
+    acceptLanguage: siteCfg.acceptLanguage,
+    geolocation: siteCfg.geolocation,
+    geoMode: siteCfg.geolocation,
+    geoLat: siteCfg.geoLat,
+    geoLng: siteCfg.geoLng,
+    webrtcMask: siteCfg.webrtcMask,
+    webrtcSpoofExit: siteCfg.webrtcSpoofExit,
+    canvasNoise: siteCfg.canvasNoise,
+    webglSpoof: siteCfg.webglSpoof,
+    webglVendor: siteCfg.webglVendor,
+    webglRenderer: siteCfg.webglRenderer,
+    audioNoise: siteCfg.audioNoise,
+    clientRectsNoise: siteCfg.clientRectsNoise,
+    fontFingerprintNoise: siteCfg.fontFingerprintNoise,
+    screenResolutionSpoof: siteCfg.screenResolutionSpoof,
+    screenWidth: siteCfg.screenWidth,
+    screenHeight: siteCfg.screenHeight,
+    devicePixelRatio: siteCfg.devicePixelRatio,
+    colorDepth: siteCfg.colorDepth,
+    timezoneSpoof: siteCfg.timezoneSpoof,
+    languageSpoof: siteCfg.languageSpoof,
+    platformSpoof: siteCfg.platformSpoof,
+    platform: siteCfg.platform,
+    hardwareConcurrency: siteCfg.hardwareConcurrency,
+    deviceMemory: siteCfg.deviceMemory,
+    tunnelMode: settings.tunnel?.mode || "system",
+    exitIp: measuredExit?.ip || profile.exitIp || null,
+    exitCountry: measuredExit?.countryCode || profile.exitCountry || rt?.exitCountry || null,
+    exitIpFamily: measuredExit?.ipFamily || profile.ipFamily || "IPv4",
+    measuredExit: profile.measuredExit || null,
+    host: h,
+    installId: installId || null,
+    disabled: siteCfg.disabled === true
+  };
+}
+function rememberQuickSpoofCfg(host, cfg) {
+  try {
+    if (!host) return;
+    if (quickSpoofCfsCache.size > 64) quickSpoofCfsCache.clear();
+    quickSpoofCfsCache.set(String(host).toLowerCase(), { cfg, at: Date.now() });
+  } catch (e) {}
+}
+async function getCachedSpoofCfg(host) {
+  const h = String(host || "").toLowerCase();
+  const hit = quickSpoofCfsCache.get(h);
+  if (hit && Date.now() - hit.at < 60000) return hit.cfg;
+  // No cached host yet: compute from the persisted runtime/settings (two
+  // storage reads, no network round trip) so the page still gets a coherent
+  // identity at document_start.
+  try {
+    const settings = await getSettings();
+    const rt = await getRuntime();
+    const installId = await getInstallId();
+    const cfg = buildQuickSpoofCfg(h, settings, rt, installId);
+    rememberQuickSpoofCfg(h, cfg);
+    return cfg;
+  } catch (e) {
+    return null;
+  }
+}
+
 // Local proxy auto-detect. MV3 exposes no raw socket API, so the only signal a
 // service worker can gather is "did an HTTP request to 127.0.0.1:PORT get a
 // response". That finds HTTP/mixed inbounds (Clash mixed port, v2rayN's HTTP
 // inbound, Privoxy) but not a SOCKS-only listener, and an open port is never
 // proof of a proxy - the UI must present the result as a guess, not a verdict.
-const LOCAL_PROXY_PORTS = [1080, 1081, 10808, 10809, 10810, 10820, 7890, 7891, 2080, 2081, 8889, 8118, 9050];
+// 11810/11820 are Vista's SOCKS/dashboard, 9060/9061 Aether WARP, and
+// 19252/33685 are previously seen Residential VPN forwarder ports; the
+// Residential VPN desktop app picks a fresh random localhost port on every
+// launch (35649, 36213, 39705 seen), so the scanner below also sweeps the
+// non-privileged dynamic range around the port gsettings reports when it can.
+const LOCAL_PROXY_PORTS = [1080, 1081, 10808, 10809, 10810, 10820, 11810, 11820, 9060, 9061, 7890, 7891, 2080, 2081, 8889, 8118, 9050];
+// Last-known live port of the Residential VPN local forwarder. Remembered in
+// session storage so switching back to proxy mode reuses the exact port without
+// re-scanning the whole ephemeral range every time.
+const RESIDENTIAL_PROXY_CACHE_KEY = "asg-residential-proxy-port";
+let lastResidentialProxy = null; // { host, port, scheme, at }
+// Residential VPN / Vista local ports seen in practice. The desktop app
+// allocates a fresh random localhost port per launch, so these are hints for
+// the priority probe; a bounded parallel sweep of the ephemeral range covers
+// a brand-new port when none of the remembered ones answers.
+const RESIDENTIAL_KNOWN_PORTS = [19252, 33685, 35649, 36213, 39705, 39975, 18081];
+const RESIDENTIAL_SCAN_PORTS = (() => {
+  const out = [];
+  // Linux default ephemeral range 32768-60999. Every random forwarder port is
+  // covered; the sweep below advances across runs and stops on first hit.
+  for (let p = 32768; p <= 60999; p += 1) out.push(p);
+  return out;
+})();
+
+// Residential forwarder answers an origin-form `GET /` with a bare 400:
+// status 400, NO Content-Type, Content-Length 0 (or absent), no body. Other
+// local proxies (sing-box 10808, Vista 11810, Aether) send text/plain or JSON.
+function isResidentialProxyResponse(res) {
+  if (!res) return false;
+  if (res.status === 407) return true;
+  if (res.status !== 400) return false;
+  if (res.headers && typeof res.headers.get === "function") {
+    const ct = res.headers.get("content-type");
+    const cl = res.headers.get("content-length");
+    if (ct && ct.trim() !== "") return false;
+    if (cl !== null && cl !== "0") return false;
+  }
+  return true;
+}
+function looksLikeHttpProxyStatus(status) { return status === 400 || status === 407; }
+function looksLikeResidentialSignature(res) { return isResidentialProxyResponse(res); }
+
+async function probePortHttpProxy(port, timeoutMs = 500) {
+  if (!port || port < 1 || port > 65535) return false;
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetch("http://127.0.0.1:" + port + "/",
+      { method: "GET", signal: ctl.signal, redirect: "manual", cache: "no-store" });
+    return isResidentialProxyResponse(res);
+  } catch (e) {
+    return false;
+  } finally {
+    clearTimeout(t);
+  }
+}
+async function probeResidentialPort(port, timeoutMs = 450) {
+  const ok = await probePortHttpProxy(port, timeoutMs);
+  return ok ? { port, scheme: "http" } : null;
+}
+
+// Probe a small prioritised list of likely Residential VPN ports. The app's
+// forwarder port is random per launch but always an ephemeral port; checking
+// the last-known port first makes the common case a single 300 ms request.
+// If none of the hints answer, a bounded background sweep of the ephemeral
+// range runs in CONTINUABLE chunks across applies and stops on first hit, so
+// a fresh random port is found within a few seconds without blocking the UI.
+let residentialScanRunning = false;
+let residentialScanState = null; // { next: number, done: boolean }
+async function detectResidentialProxyPort(opts = {}) {
+  const priority = [];
+  const addPriority = (p) => {
+    const n = Number(p);
+    if (Number.isFinite(n) && n >= 1024 && n <= 65535 && !priority.includes(n)) priority.push(n);
+  };
+  if (lastResidentialProxy && lastResidentialProxy.port) addPriority(lastResidentialProxy.port);
+  try {
+    const cached = await chrome.storage.session.get(RESIDENTIAL_PROXY_CACHE_KEY);
+    if (cached && cached[RESIDENTIAL_PROXY_CACHE_KEY]) addPriority(cached[RESIDENTIAL_PROXY_CACHE_KEY]);
+  } catch (e) {}
+  for (const p of RESIDENTIAL_KNOWN_PORTS) addPriority(p);
+
+  const remember = (port) => {
+    lastResidentialProxy = { host: "127.0.0.1", port, scheme: "http", at: Date.now() };
+    try {
+      const set = chrome.storage.session.set({ [RESIDENTIAL_PROXY_CACHE_KEY]: port });
+      if (set && typeof set.catch === "function") set.catch(() => {});
+    } catch (e) {}
+    return lastResidentialProxy;
+  };
+
+  // Round 1: prioritised ports in parallel (fast; usually resolves at once).
+  const priorityResults = await Promise.all(priority.map(async (port) => (
+    (await probeResidentialPort(port, 450)) ? port : 0
+  )));
+  const firstHit = priorityResults.find((p) => p);
+  if (firstHit) {
+    residentialScanState = null;
+    return remember(firstHit);
+  }
+
+  // Round 2 (background, not awaited by a mode switch): bounded parallel scan
+  // of the ephemeral range. State advances across runs so a fresh random port
+  // is found within seconds without ever stalling the UI.
+  if (!opts.allowScan || residentialScanRunning) return null;
+  residentialScanRunning = true;
+  const deadline = Date.now() + (opts.scanBudgetMs || 2500);
+  if (!residentialScanState || residentialScanState.done) residentialScanState = { next: 0, done: false };
+  let foundPort = 0;
+  let cursor = residentialScanState.next;
+  const workers = 256;
+  const sweep = async () => {
+    while (!foundPort && Date.now() < deadline) {
+      const idx = cursor++;
+      if (idx >= RESIDENTIAL_SCAN_PORTS.length) { residentialScanState.done = true; return; }
+      const port = RESIDENTIAL_SCAN_PORTS[idx];
+      // eslint-disable-next-line no-await-in-loop
+      if (await probeResidentialPort(port, 200)) { foundPort = port; return; }
+    }
+  };
+  await Promise.all(Array.from({ length: workers }, () => sweep()));
+  residentialScanState.next = Math.min(cursor, RESIDENTIAL_SCAN_PORTS.length);
+  residentialScanRunning = false;
+  if (!foundPort) return null;
+  residentialScanState = null;
+  const detected = remember(foundPort);
+  try {
+    const settingsNow = await getSettings();
+    if (settingsNow.enabled !== false && settingsNow.tunnel?.enabled !== false &&
+        (settingsNow.tunnel?.mode || "system") === "proxy") {
+      const curPort = Number(settingsNow.proxy && settingsNow.proxy.port);
+      const curAlive = curPort ? !!(await probeResidentialPort(curPort, 250)) : false;
+      if (!curAlive) {
+        const updated = { ...settingsNow, proxy: { ...(settingsNow.proxy || {}), scheme: "http", host: "127.0.0.1", port: foundPort } };
+        selfSettingsWriteAt = Date.now();
+        await chrome.storage.local.set({ [SETTINGS_KEY]: updated });
+        await applyAll(updated, "patch");
+        scheduleProbe(updated);
+        scheduleVPNCheck(updated);
+      }
+    }
+  } catch (e) {}
+  return detected;
+}
+
+// Remember a proxy selected by the user (e.g. a working loopback port) so the
+// Residential detector can prefer it. Generic default proxies (sing-box 10808,
+// Vista 11810, Aether 9060) are never treated as Residential hints.
+function rememberProxyChoice(proxy) {
+  const p = proxy || {};
+  const h = String(p.host || "").trim().toLowerCase();
+  if (h !== "127.0.0.1" && h !== "localhost" && h !== "::1") return;
+  const port = Number(p.port);
+  if (!Number.isFinite(port) || port < 1 || port > 65535) return;
+  if ([10808, 10809, 10810, 11810, 9060].includes(port)) return;
+  lastResidentialProxy = { host: "127.0.0.1", port, scheme: p.scheme || "http", at: Date.now() };
+}
+
 async function probeLocalProxyPorts() {
   const found = [];
   await Promise.all(LOCAL_PROXY_PORTS.map(async (port) => {
@@ -2551,8 +2797,46 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
   // Zero-leak mode makes the kill-switch non-optional: it exists to stop a
   // leak, so it must also apply when the seal is armed from this side.
   const killSwitch = tunnel.killSwitch !== false || adv.zeroLeakMode === true;
-  const proxy = settings.proxy || {};
+  let proxy = settings.proxy || {};
   const tunnelMode = tunnel.mode || "system";
+
+  // Residential VPN in proxy mode: the desktop app exposes a forwarder on a
+  // random 127.0.0.1 port that changes on every launch, and its settings are
+  // not readable from an MV3 service worker. Detect the live port once and
+  // use it when the saved proxy is still on the previous/default port, so
+  // switching to PROXY VPN uses Residential VPN automatically without making
+  // the user edit the port by hand.
+  let residentialProxyDetected = null;
+  if (enabled && tunnelMode === "proxy") {
+    try {
+      residentialProxyDetected = await detectResidentialProxyPort({ allowScan: false });
+      if (!residentialProxyDetected) {
+        // No hinted port answered: run a bounded background scan, then pick up
+        // the result on a later apply (or via its own re-apply when found).
+        try { detectResidentialProxyPort({ allowScan: true, scanBudgetMs: 1500 }).catch(() => {}); } catch (e) {}
+      }
+      if (residentialProxyDetected && residentialProxyDetected.port) {
+        const savedPort = Number(proxy.port);
+        const savedHost = String(proxy.host || "").trim().toLowerCase();
+        const targetScheme = residentialProxyDetected.scheme || "http";
+        // PROXY mode is explicitly backed by Residential VPN: whenever the live
+        // Residential forwarder (or its bridge) is found, use it, even if the
+        // old saved port is another local proxy (10808 etc). Persist the new
+        // endpoint so popup/options and the next apply agree.
+        if (savedHost !== "127.0.0.1" || savedPort !== residentialProxyDetected.port || String(proxy.scheme) !== targetScheme) {
+          proxy = { ...proxy, scheme: targetScheme, host: "127.0.0.1", port: residentialProxyDetected.port };
+          try {
+            const updated = { ...settings, proxy };
+            selfSettingsWriteAt = Date.now();
+            await chrome.storage.local.set({ [SETTINGS_KEY]: updated });
+          } catch (e) {}
+        }
+        // Keep the in-memory settings in step with the persisted proxy so the
+        // PAC and the route key built below use the live Residential endpoint.
+        settings = { ...settings, proxy: { ...proxy } };
+      }
+    } catch (e) {}
+  }
 
   // Seal the language header before anything else can send a request; the
   // measured profile re-applies the exact value further down (see
@@ -2579,15 +2863,80 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
   // True only when this run actually measured the exit on the CURRENT route.
   // A cached value reused from an older route must never be stamped as fresh.
   let exitMeasuredNow = false;
+  let latencyPatch = null;
 
   // The probe cycle already measured the exit; reusing it avoids a second
   // network round trip on every alarm tick. A reused measurement is live by
   // definition, whichever probe produced it.
   const reusedExit = probeMeasuredExit ? probeMeasuredExit : null;
-  if (reusedExit) {
-    measuredExit = reusedExit;
-    exitFresh = true;
-    exitMeasuredNow = true;
+  // ── MODE SWITCH FAST PATH ─────────────────────────────────────────────
+  // Switching between system/proxy mode (or changing the proxy port) changes
+  // the route key, so cachedExitIsHealthy() is false and the slow 7-provider
+  // probe (6 s timeout) would run inside the interaction itself. Measure with
+  // the lean probe once, BEFORE the route decision, so the rest of apply sees
+  // a fresh exit and the popup gets an immediate answer.
+  let quickModeExit = null;
+  const isModeChangeTrigger = trigger === "patch" || trigger === "set-config" ||
+    trigger === "storage-change" || trigger === "manual-apply";
+  const routeChangedNow = !rt.exitRouteKey || rt.exitRouteKey !== routeKeyFor(settings);
+  if (enabled && isModeChangeTrigger && routeChangedNow && !reusedExit) {
+    // Install the NEW route before measuring: a system -> proxy switch must
+    // probe through the Residential PAC, not through the old OS route. This is
+    // what makes both the exit spec and the mode switch correct on the first
+    // pass, and keeps the probe lean (fast providers only, short deadline).
+    try {
+      const wantPac = tunnelMode === "proxy" && proxyConfigValid(proxy);
+      if (wantPac) {
+        const earlyPac = buildPacScript(proxy, settings.bypass || [], compatSitesFor(settings.spoof));
+        if (appliedProxyMode !== "pac_script" || appliedPacData !== earlyPac) {
+          selfProxyWriteAt = Date.now();
+          await chrome.proxy.settings.set({
+            value: { mode: "pac_script", pacScript: { data: earlyPac, mandatory: true } },
+            scope: "regular"
+          });
+          selfProxyWriteAt = Date.now();
+          appliedProxyMode = "pac_script";
+          appliedPacData = earlyPac;
+          persistAppliedProxy();
+        }
+      } else if (appliedProxyMode !== "system") {
+        selfProxyWriteAt = Date.now();
+        await chrome.proxy.settings.set({ value: { mode: "system" }, scope: "regular" });
+        selfProxyWriteAt = Date.now();
+        appliedProxyMode = "system";
+        appliedPacData = null;
+        persistAppliedProxy();
+      }
+    } catch (e) {}
+    try {
+      const t0 = Date.now();
+      const quick = await probeExitEndpoints(MODE_SWITCH_PROBE_TIMEOUT_MS, { lean: true });
+      if (quick && quick.countryCode) {
+        quickModeExit = quick;
+        probeMeasuredExit = quick;
+        measuredExit = quick;
+        exitFresh = quick.countryCode !== "IR";
+        exitMeasuredNow = true;
+        lastKnownVPNExit = quick;
+        lastKnownVPNExitAt = Date.now();
+        persistExitCache();
+        if (exitFresh && tunnelMode === "system") {
+          vpnDetected = true;
+          vpnMethod = "exit-ip";
+          vpnExitCountry = quick.countryCode;
+          vpnAdapterActive = true;
+        }
+        if (latencyPatch == null) latencyPatch = Date.now() - t0;
+      }
+    } catch (e) {}
+  }
+  const effectiveReused = reusedExit || quickModeExit;
+  if (effectiveReused) {
+    if (reusedExit) {
+      measuredExit = reusedExit;
+      exitFresh = true;
+      exitMeasuredNow = true;
+    }
     // A successful probe does not undo interface evidence from the previous
     // cycle. Clearing it here made the "VPN" check warn on every tick and
     // dropped a system tunnel back to warmup (and therefore back under the
@@ -2596,7 +2945,7 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
     vpnAdapterActive = rt.vpnAdapterActive === true;
     vpnInterface = rt.vpnInterface || null;
     vpnMethod = rt.vpnMethod || null;
-    vpnExitCountry = reusedExit.countryCode || rt.vpnExitCountry || null;
+    vpnExitCountry = effectiveReused.countryCode || rt.vpnExitCountry || null;
     // Linux fix: `chrome.system.network.getNetworkInterfaces` is not usable by
     // an ordinary MV3 extension on Linux/Windows (the system.network permission
     // is allowlisted to platform apps), so the interface scan can NEVER see a
@@ -2606,12 +2955,12 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
     // "exit-ip" method names. Record it so the popup banner and the VPN check
     // reflect reality.
     if (enabled && tunnelMode === "system" &&
-        reusedExit && reusedExit.countryCode && reusedExit.countryCode !== "IR") {
+        effectiveReused.countryCode && effectiveReused.countryCode !== "IR") {
       vpnDetected = true;
       if (!vpnMethod || vpnMethod === "interface-unverified") {
         vpnMethod = vpnInterface ? "interface" : "exit-ip";
       }
-      vpnExitCountry = reusedExit.countryCode;
+      vpnExitCountry = effectiveReused.countryCode;
       // In system mode the OS owns the route, so a live foreign exit measured on
       // that route means the OS tunnel IS carrying traffic: mark it active so the
       // block stays lifted and the popup/checks agree for this whole cycle. This
@@ -2624,6 +2973,7 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
     // A live tunnel outranks the configured proxy. Only the triggers that
     // must see the current network force a fresh scan; everything else uses
     // the 60 s cache so opening the popup or flipping a switch stays instant.
+    const isModeSwitch = trigger === "patch" || trigger === "set-config" || trigger === "storage-change";
     const vpnInfo = await detectSystemVPN(VPN_FRESH_TRIGGERS.has(trigger));
     if (vpnInfo.detected) {
       vpnMethod = "interface";
@@ -2635,7 +2985,9 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
       // even in system mode and then treated the tunnel as interface-unverified,
       // arming the kill-switch over a healthy Arman tunnel.
       const cached = rawCached && cachedExitIsHealthy(rt, rawCached, settings) ? rawCached : null;
-      const exitInfo = cached || (await probeVPNExitCountry(false));
+      const exitInfo = cached || (isModeSwitch
+        ? await probeExitEndpoints(MODE_SWITCH_PROBE_TIMEOUT_MS, { lean: true })
+        : await probeVPNExitCountry(false));
       exitFresh = cached ? true : !!(exitInfo && exitInfo.countryCode && exitInfo.countryCode !== "IR");
       exitMeasuredNow = !cached && !!exitInfo;
       if (exitInfo && exitInfo.countryCode === "IR") {
@@ -2686,7 +3038,15 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
     // by a live probe rather than treated as an unverified adapter.
     const rawCached = VPN_FRESH_TRIGGERS.has(trigger) ? null : recentExit(EXIT_CACHE_TTL_MS);
     const cached = rawCached && cachedExitIsHealthy(rt, rawCached, settings) ? rawCached : null;
-    const exitInfo = cached || (await probeExitEndpoints());
+    // Mode/settings patches are interactive: use the lean probe (fast rich
+    // providers only, short deadline) so switching system <-> proxy answers in
+    // a few hundred ms instead of waiting on the full 7-provider 6 s probe.
+    // Startup/failure paths still use the full provider set.
+    const isInteractiveChange = trigger === "patch" || trigger === "set-config" ||
+      trigger === "storage-change" || trigger === "manual-apply";
+    const exitInfo = cached || (isInteractiveChange
+      ? await probeExitEndpoints(MODE_SWITCH_PROBE_TIMEOUT_MS, { lean: true })
+      : await probeExitEndpoints());
     exitFresh = cached ? true : !!(exitInfo && exitInfo.countryCode && exitInfo.countryCode !== "IR");
     exitMeasuredNow = !cached && !!exitInfo;
     if (exitInfo && exitInfo.countryCode && exitInfo.countryCode !== "IR") {
@@ -2973,6 +3333,7 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
     exitLat: measuredExit?.lat || rt.exitLat,
     exitLng: measuredExit?.lng || rt.exitLng,
     exitIsp: measuredExit?.isp || rt.exitIsp,
+    ...(latencyPatch != null ? { latencyMs: latencyPatch } : {}),
     // The identity the page is actually being served. Stored so the popup, the
     // audit harness and the user can compare "what the extension claims" with
     // "what the page sees" without trusting either side's word for it.
@@ -3165,6 +3526,7 @@ async function broadcastSpoofConfig(profile, settings, measuredExit) {
           installId: installId,
           disabled: siteCfg.disabled
         };
+        try { rememberQuickSpoofCfg(frameHost, { ...frameCfg, host: String(frameHost || "").toLowerCase() }); } catch (e) {}
 
         try {
           // spoof.js is already running in this frame from the manifest
@@ -3973,7 +4335,9 @@ async function patchSettings(patch) {
   if (!hasIranBypass) {
     merged.bypass = [...merged.bypass, ...DEFAULT_SETTINGS.bypass.filter(b => b.includes(".ir") || b === "ir" || b === "digikala.com")];
   }
+  selfSettingsWriteAt = Date.now();
   await chrome.storage.local.set({ [SETTINGS_KEY]: merged });
+  rememberProxyChoice(merged.proxy);
   await applyAll(merged, "patch");
   return merged;
 }
@@ -3986,6 +4350,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     try {
       switch (msg.type) {
+        case "GET_CACHED_SPOOF_CFG": {
+          // inject-loader.js asks for this at document_start (ISOLATED) and
+          // relays it to spoof.js in MAIN before the page's first paint.
+          try {
+            const cfg = await getCachedSpoofCfg(msg.host || "");
+            sendResponse({ ok: !!cfg, cfg });
+          } catch (e) {
+            sendResponse({ ok: false, cfg: null });
+          }
+          break;
+        }
         case "GET_STATUS": {
           const settings = await getSettings();
           let rt = await getRuntime();
@@ -4105,9 +4480,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (msg.patch && msg.patch.protection && msg.patch.protection.level !== undefined) {
             merged = applyProtectionPreset(merged, msg.patch.protection.level);
           }
+          selfSettingsWriteAt = Date.now();
           await chrome.storage.local.set({ [SETTINGS_KEY]: merged });
+          rememberProxyChoice(merged.proxy);
           await applyAll(merged, "patch");
           scheduleProbe(merged);
+          scheduleVPNCheck(merged);
           sendResponse({ ok: true, settings: merged });
           break;
         }
@@ -4134,8 +4512,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const current = await getSettings();
           const merged = deepMerge(current, cfg);
           merged.version = SETTINGS_VERSION;
+          selfSettingsWriteAt = Date.now();
           await chrome.storage.local.set({ [SETTINGS_KEY]: merged });
+          rememberProxyChoice(merged.proxy);
           await applyAll(merged, "set-config");
+          scheduleProbe(merged);
+          scheduleVPNCheck(merged);
           sendResponse({ ok: true });
           break;
         }
@@ -4245,6 +4627,13 @@ if (chrome.proxy && chrome.proxy.settings && chrome.proxy.settings.onChange &&
 chrome.storage.onChanged.addListener(async (changes, area) => {
   if (area !== "local") return;
   if (changes.settings) {
+    // A message handler (PATCH_SETTINGS / SET_CONFIG / patchSettings / RESET)
+    // already writes storage and runs applyAll inline. Chrome still delivers
+    // storage.onChanged for that same write; running applyAll a second time
+    // serialised behind the first was a major source of the mode-switch delay
+    // (two chained applies, two probes). Skip our own echo; external writes
+    // (e.g. another context writing storage directly) still apply.
+    if (Date.now() - selfSettingsWriteAt < SELF_SETTINGS_ECHO_MS) return;
     const settings = await getSettings();
     await applyAll(settings, "storage-change");
     scheduleProbe(settings);
@@ -4535,6 +4924,8 @@ async function injectContentScript(tabId, frameId = 0, frameUrl = null) {
       exitIpFamily: measured?.ipFamily || "IPv4",
       disabled: siteCfg.disabled
     };
+    // Cache this host's config for the document_start fast bridge.
+    rememberQuickSpoofCfg(host, { ...spoofCfg, host: String(host || "").toLowerCase() });
 
     // First load spoof.js (it defines installSpoofs on window)
     // Delivery only: the manifest content script has already run spoof.js in
@@ -4737,7 +5128,14 @@ function __hooks() {
     hydrateExitCache,
     EXIT_CACHE_TTL_MS,
     exitSpecChanged,
-    refreshExitOnActivity
+    refreshExitOnActivity,
+    getCachedSpoofCfg,
+    rememberQuickSpoofCfg,
+    detectResidentialProxyPort,
+    probePortHttpProxy,
+    SELF_SETTINGS_ECHO_MS,
+    MODE_SWITCH_PROBE_TIMEOUT_MS,
+    get selfSettingsWriteAt() { return selfSettingsWriteAt; }
   };
 }
 

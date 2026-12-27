@@ -48,7 +48,11 @@ function makeWorld(opts) {
       const i = a.indexOf(fn);
       if (i >= 0) a.splice(i, 1);
     },
-    dispatchEvent: function() { return true; },
+    dispatchEvent: function(ev) {
+      const t = ev && ev.type;
+      (windowListeners[t] || []).slice().forEach((fn) => fn({ type: t, detail: ev && ev.detail }));
+      return true;
+    },
     fetch: async () => ({ ok: true, json: async () => ({}), headers: new Map() })
   };
 
@@ -1022,6 +1026,37 @@ async function main() {
     const hev = await wc.navigator.userAgentData.getHighEntropyValues(["platformVersion"]);
     ok(hev.platform === "Windows" && hev.platformVersion === "6.8.0",
       "getHighEntropyValues moves the platform FAMILY but leaves platformVersion as the REAL wire value (got platform=\"" + hev.platform + "\", platformVersion=\"" + hev.platformVersion + "\")");
+  }
+
+  // ---- 16. fast CustomEvent channel + default Intl.Locale ----
+  console.log("fast config channel and Intl.Locale");
+  {
+    // The ISOLATED loader relays the cached config via a CustomEvent named
+    // "__asgBootstrap". spoof.js must accept it only while the Symbol slot is
+    // not yet installed, and once installed the Symbol slot is gone.
+    const wf = makeWorld();
+    wf.window.dispatchEvent({ type: "__asgBootstrap", detail: Object.assign({}, EXIT_CFG) });
+    ok(wf.navigator.language === "ru-RU" && wf.__api.Intl.DateTimeFormat().resolvedOptions().timeZone === "Europe/Moscow",
+      "CustomEvent __asgBootstrap delivers the spoof config at document_start");
+    ok(Object.getOwnPropertySymbols(wf.window).every((s) => !String(s).includes("__asgBootstrap")),
+      "fast CustomEvent path deletes the Symbol bootstrap slot after install");
+
+    // Re-dispatch on an already-installed document must be ignored (one-shot).
+    wf.window.dispatchEvent({ type: "__asgBootstrap", detail: { disabled: true } });
+    ok(wf.navigator.language === "ru-RU",
+      "a second __asgBootstrap event cannot tear down an installed spoof");
+
+    // new Intl.Locale(navigator.language) must yield the profile region (Muse
+    // sends `region` from this exact expression). A no-arg call stays native
+    // Chromium contract (throws TypeError), never fabricated.
+    if (typeof wf.__api.Intl.Locale === "function") {
+      const explicit = new wf.__api.Intl.Locale(wf.navigator.language);
+      ok(explicit.region === "RU" && explicit.language === "ru",
+        "Intl.Locale(navigator.language).region matches profile (got " + explicit.toString() + ")");
+      let threw = false;
+      try { new wf.__api.Intl.Locale(); } catch (e) { threw = true; }
+      ok(threw, "Intl.Locale() with no argument preserves native TypeError contract");
+    }
   }
 
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");

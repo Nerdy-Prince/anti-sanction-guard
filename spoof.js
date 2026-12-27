@@ -708,6 +708,7 @@
           }, bigToLocale);
         }
       } catch (e) {}
+
     }
 
     // --- 3. GEOLOCATION SPOOFING ---
@@ -1732,6 +1733,25 @@
   // real config arrives.
   const BOOT_SLOT = Symbol.for("__asgBootstrap");
   let bootPending = true;
+
+  // Fast-path delivery from the ISOLATED loader: inject-loader.js fetches the
+  // cached config from the service worker at document_start and dispatches a
+  // CustomEvent under the shared bootstrap key. The event name is the same
+  // string as the Symbol description ("__asgBootstrap") and carries the exact
+  // same config object the Symbol slot carries. It only installs when the
+  // slot has not already been consumed; the Symbol slot below remains the
+  // authoritative channel for chrome.scripting.executeScript delivery.
+  try {
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("__asgBootstrap", function (ev) {
+        if (applied || !ev || !ev.detail || typeof ev.detail !== "object") return;
+        bootPending = false;
+        try { delete window[BOOT_SLOT]; } catch (e) {}
+        try { installSpoofs(ev.detail); } catch (e) {}
+      }, { once: true });
+    }
+  } catch (e) {}
+
   try {
     const pre = Object.getOwnPropertyDescriptor(window, BOOT_SLOT);
     if (pre && "value" in pre && pre.value && typeof pre.value === "object") {

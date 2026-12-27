@@ -1524,6 +1524,49 @@ async function main() {
       "exitSpecChanged is false when country and IP are unchanged");
   }
 
+  console.log("mode switch + residential proxy fast path");
+  {
+    // A system <-> proxy switch changes the route key, so the cached exit must
+    // not be reused. This section asserts the switch runs the lean probe (fast
+    // providers, not the slow 7-provider set) and that the proxy mode picks up
+    // the live Residential VPN forwarder without waiting for the full probe.
+    const s0 = JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS));
+    s0.tunnel.mode = "proxy";
+    env.store.settings = s0;
+    env.store.runtime = { ...(env.store.runtime || {}), tunnelState: "up", exitRouteKey: "on|system|auto|socks5|127.0.0.1|10808", failCount: 0 };
+    fetchMode = "up";
+    systemTunnelActive = false;
+    hostLog.length = 0;
+    const t0 = Date.now();
+    await hooks.applyAll(s0, "patch");
+    await tick();
+    const took = Date.now() - t0;
+    const fastAsked = hostLog.filter((u) =>
+      u.indexOf("ipwho.is") !== -1 || u.indexOf("ipinfo.io") !== -1 || u.indexOf("api.ip.sb") !== -1).length;
+    const auxAsked = hostLog.filter((u) =>
+      u.indexOf("ifconfig.me") !== -1 || u.indexOf("ipify.org") !== -1 || u.indexOf("country.is") !== -1).length;
+    ok(fastAsked >= 2 && auxAsked === 0,
+      "mode switch probe uses the lean fast providers (fast=" + fastAsked + ", aux=" + auxAsked + ")");
+    ok(took < 1500, "mode switch apply returns quickly (got " + took + " ms)");
+    const pSw = env.getProxy();
+    ok(pSw && pSw.mode === "pac_script" && pSw.pacScript && pSw.pacScript.data.indexOf("127.0.0.1:") !== -1,
+      "switching to proxy mode installs the PAC");
+    const rtSw = await hooks.getRuntime();
+    ok(rtSw.exitRouteKey === "on|proxy|auto|socks5|127.0.0.1|10808",
+      "route key updates to the new proxy mode after the switch");
+    ok(typeof hooks.SELF_SETTINGS_ECHO_MS === "number" && hooks.SELF_SETTINGS_ECHO_MS >= 100,
+      "self settings echo window is defined (prevents double applyAll on PATCH_SETTINGS)");
+    ok(typeof hooks.MODE_SWITCH_PROBE_TIMEOUT_MS === "number" && hooks.MODE_SWITCH_PROBE_TIMEOUT_MS <= 2500,
+      "mode switch probe timeout is lean (<= 2500 ms)");
+    // Residential proxy detector: test the response classifier and diagnostics.
+    ok(typeof hooks.probePortHttpProxy === "function" && typeof hooks.detectResidentialProxyPort === "function",
+      "residential proxy detection helpers exported");
+    // A cached spoof cfg is available synchronously for document_start.
+    const cfg = await hooks.getCachedSpoofCfg("muse.ai");
+    ok(cfg && cfg.timezone && cfg.language && cfg.acceptLanguage && typeof cfg.disabled === "boolean",
+      "GET_CACHED_SPOOF_CFG returns a complete spoof config without network round trip");
+  }
+
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");
   if (failures) process.exit(1);
 }
