@@ -27,6 +27,10 @@
     bypass: document.getElementById("optBypass"),
     scanProxy: document.getElementById("optScanProxy"),
     scanResult: document.getElementById("optScanResult"),
+    scanVpnPorts: document.getElementById("optScanVpnPorts"),
+    scanVpnPortsDeep: document.getElementById("optScanVpnPortsDeep"),
+    scanVpnStatus: document.getElementById("optScanVpnStatus"),
+    vpnPortList: document.getElementById("optVpnPortList"),
 
     // Spoofing
     autoProfile: document.getElementById("optAutoProfile"),
@@ -562,6 +566,102 @@
     }
   }
 
+  // ─── System VPN port scanner (country + provider per local proxy port) ───
+  function renderVpnPorts(ports) {
+    if (!els.vpnPortList) return;
+    els.vpnPortList.textContent = "";
+    if (!ports || !ports.length) {
+      els.vpnPortList.hidden = true;
+      return;
+    }
+    els.vpnPortList.hidden = false;
+    ports.forEach((p) => {
+      const row = document.createElement("div");
+      row.className = "vpn-port-row";
+
+      const main = document.createElement("div");
+      main.className = "vpn-port-main";
+      const title = document.createElement("span");
+      title.className = "vpn-port-title";
+      title.textContent = `:${p.port}  ${String(p.scheme || "http").toUpperCase()}  ${p.country || "??"}`;
+      const meta = document.createElement("span");
+      meta.className = "vpn-port-meta";
+      meta.textContent = [
+        p.provider || "Unknown provider",
+        p.city || p.countryName || "",
+        p.ip || "",
+        (p.org && p.org !== p.provider) ? p.org : "",
+        typeof p.latencyMs === "number" ? p.latencyMs + "ms" : "",
+        (p.isIran ? "IRAN EXIT" : "")
+      ].filter(Boolean).join(" · ");
+      main.append(title, meta);
+
+      const badge = document.createElement("span");
+      badge.className = "vpn-port-tag";
+      badge.textContent = p.isResidential ? "RESIDENTIAL" : (p.isIran ? "IR" : "VPN");
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-mini vpn-port-btn";
+      btn.textContent = "CONNECT";
+      btn.addEventListener("click", async () => {
+        els.scheme.value = p.scheme || "http";
+        els.host.value = p.host || "127.0.0.1";
+        els.port.value = String(p.port);
+        if (els.tunnelModeProxy) {
+          els.tunnelModeProxy.checked = true;
+          if (els.tunnelModeSystem) els.tunnelModeSystem.checked = false;
+        }
+        const cfg = collectConfig();
+        cfg.proxy.scheme = p.scheme || "http";
+        cfg.proxy.host = p.host || "127.0.0.1";
+        cfg.proxy.port = p.port;
+        cfg.proxy.pinned = true;
+        if (els.tunnelModeProxy) cfg.tunnel.mode = "proxy";
+        const ok = await saveConfig(cfg);
+        if (ok) {
+          if (els.scanVpnStatus) {
+            els.scanVpnStatus.textContent = `Connected to :${p.port} (${p.scheme || "http"}) — ${p.country || "?"} / ${p.provider || "unknown"}`;
+          }
+          showToast(`Connected via :${p.port} (${p.country || "?"})`, "ok");
+        }
+      });
+
+      row.append(main, badge, btn);
+      els.vpnPortList.appendChild(row);
+    });
+  }
+
+  async function scanVpnPorts(deep) {
+    if (!els.scanVpnStatus) return;
+    if (els.scanVpnPorts) els.scanVpnPorts.disabled = true;
+    if (els.scanVpnPortsDeep) els.scanVpnPortsDeep.disabled = true;
+    els.scanVpnStatus.textContent = deep
+      ? "Deep scanning local ports 32768–60999 and probing exits…"
+      : "Scanning local VPN ports and probing exit country/provider…";
+    try {
+      const r = await chrome.runtime.sendMessage({ type: "SCAN_VPN_PORTS", deep: deep === true });
+      if (!r || !r.ok) {
+        els.scanVpnStatus.textContent = "Scan failed: " + ((r && r.error) || "no response");
+        renderVpnPorts([]);
+        return;
+      }
+      const ports = r.ports || [];
+      if (!ports.length) {
+        els.scanVpnStatus.textContent = "No working proxy/VPN port found. Make sure your VPN client is running.";
+        renderVpnPorts([]);
+        return;
+      }
+      els.scanVpnStatus.textContent = `${ports.length} port(s) found in ${Math.round((r.tookMs || 0) / 100) / 10}s — choose one and press CONNECT.`;
+      renderVpnPorts(ports);
+    } catch (e) {
+      els.scanVpnStatus.textContent = "Scan failed: " + (e && e.message ? e.message : e);
+    } finally {
+      if (els.scanVpnPorts) els.scanVpnPorts.disabled = false;
+      if (els.scanVpnPortsDeep) els.scanVpnPortsDeep.disabled = false;
+    }
+  }
+
   // ─── Event Listeners ───
   function bindEvents() {
     // Core switches
@@ -591,12 +691,15 @@
     // Actions
     els.btnApply.addEventListener("click", async () => {
       const cfg = collectConfig();
+      cfg.proxy.pinned = true;
       await saveConfig(cfg);
     });
 
     els.btnReset.addEventListener("click", resetConfig);
     els.btnTest.addEventListener("click", testFingerprint);
     if (els.scanProxy) els.scanProxy.addEventListener("click", scanLocalProxy);
+    if (els.scanVpnPorts) els.scanVpnPorts.addEventListener("click", () => scanVpnPorts(false));
+    if (els.scanVpnPortsDeep) els.scanVpnPortsDeep.addEventListener("click", () => scanVpnPorts(true));
 
     // Protection level
     if (els.btnSoften) els.btnSoften.addEventListener("click", softenHost);

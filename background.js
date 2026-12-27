@@ -2153,7 +2153,11 @@ let lastResidentialProxy = null; // { host, port, scheme, at }
 // allocates a fresh random localhost port per launch, so these are hints for
 // the priority probe; a bounded parallel sweep of the ephemeral range covers
 // a brand-new port when none of the remembered ones answers.
-const RESIDENTIAL_KNOWN_PORTS = [19252, 33685, 35649, 36213, 39705, 39975, 18081];
+  // Residential VPN / Vista local ports seen in practice. The desktop app
+  // allocates a fresh random localhost port per launch, so these are hints for
+  // the priority probe; a bounded parallel sweep of the ephemeral range covers
+  // a brand-new port when none of the remembered ones answers.
+const RESIDENTIAL_KNOWN_PORTS = [19252, 33685, 35649, 36213, 39705, 39975, 34949, 18081];
 const RESIDENTIAL_SCAN_PORTS = (() => {
   const out = [];
   // Linux default ephemeral range 32768-60999. Every random forwarder port is
@@ -2188,6 +2192,28 @@ async function probePortHttpProxy(port, timeoutMs = 500) {
     const res = await fetch("http://127.0.0.1:" + port + "/",
       { method: "GET", signal: ctl.signal, redirect: "manual", cache: "no-store" });
     return isResidentialProxyResponse(res);
+  } catch (e) {
+    return false;
+  } finally {
+    clearTimeout(t);
+  }
+}
+// Generic "is any local HTTP/mixed proxy listening on this port" check used to
+// verify a user-pinned choice (Vista/Arman/Residential/other) before letting
+// Residential auto-detection override it.
+async function probeAnyLocalProxyAlive(port, timeoutMs = 400) {
+  if (!port || port < 1 || port > 65535) return false;
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetch("http://127.0.0.1:" + port + "/",
+      { method: "GET", signal: ctl.signal, redirect: "manual", cache: "no-store" });
+    if (!res) return false;
+    if (res.status === 400 || res.status === 407) {
+      const ct = res.headers && typeof res.headers.get === "function" ? (res.headers.get("content-type") || "") : "";
+      return !/html|json/i.test(ct);
+    }
+    return res.status === 200;
   } catch (e) {
     return false;
   } finally {
@@ -2241,11 +2267,17 @@ async function detectResidentialProxyPort(opts = {}) {
 
   // Round 2 (background, not awaited by a mode switch): bounded parallel scan
   // of the ephemeral range. State advances across runs so a fresh random port
-  // is found within seconds without ever stalling the UI.
+  // is found within seconds without ever stalling the UI. When the budget
+  // runs out before reaching the end, the next apply resumes from `next`
+  // (not from 0 again) until the whole range has been checked once.
   if (!opts.allowScan || residentialScanRunning) return null;
   residentialScanRunning = true;
   const deadline = Date.now() + (opts.scanBudgetMs || 2500);
-  if (!residentialScanState || residentialScanState.done) residentialScanState = { next: 0, done: false };
+  if (!residentialScanState) residentialScanState = { next: 0, done: false };
+  if (residentialScanState.done) {
+    residentialScanRunning = false;
+    return null;
+  }
   let foundPort = 0;
   let cursor = residentialScanState.next;
   const workers = 256;
@@ -2268,10 +2300,12 @@ async function detectResidentialProxyPort(opts = {}) {
     const settingsNow = await getSettings();
     if (settingsNow.enabled !== false && settingsNow.tunnel?.enabled !== false &&
         (settingsNow.tunnel?.mode || "system") === "proxy") {
-      const curPort = Number(settingsNow.proxy && settingsNow.proxy.port);
-      const curAlive = curPort ? !!(await probeResidentialPort(curPort, 250)) : false;
+      const curProxy = settingsNow.proxy || {};
+      const curPort = Number(curProxy.port);
+      const curPinned = curProxy.pinned === true;
+      const curAlive = curPinned ? true : (curPort ? !!(await probeResidentialPort(curPort, 250)) : false);
       if (!curAlive) {
-        const updated = { ...settingsNow, proxy: { ...(settingsNow.proxy || {}), scheme: "http", host: "127.0.0.1", port: foundPort } };
+        const updated = { ...settingsNow, proxy: { ...curProxy, scheme: "http", host: "127.0.0.1", port: foundPort, pinned: false } };
         selfSettingsWriteAt = Date.now();
         await chrome.storage.local.set({ [SETTINGS_KEY]: updated });
         await applyAll(updated, "patch");
@@ -2294,6 +2328,274 @@ function rememberProxyChoice(proxy) {
   if (!Number.isFinite(port) || port < 1 || port > 65535) return;
   if ([10808, 10809, 10810, 11810, 9060].includes(port)) return;
   lastResidentialProxy = { host: "127.0.0.1", port, scheme: p.scheme || "http", at: Date.now() };
+}
+
+// ── SYSTEM VPN PORT SCANNER ────────────────────────────────────────────
+// Discovers local proxy/VPN ports (HTTP, SOCKS5/SOCKS4, mixed), measures the
+// exit IP/country/provider through each working one, and returns a ranked
+// list so the options page can let the user pick one and connect.
+// MV3 has no per-request proxy option, so each candidate is probed by
+// temporarily installing a PAC that routes ONLY the probe host through that
+// candidate (everything else keeps the currently active route) and restoring
+// the original chrome.proxy value afterwards.
+const VPN_SCAN_ORIGIN_TIMEOUT_MS = 500;
+const VPN_SCAN_EXIT_TIMEOUT_MS = 6000;
+let proxyScanActive = false;
+
+function pacDirectiveForProxy(proxyCfg) {
+  const p = proxyCfg || {};
+  const scheme = String(p.scheme || "http").toLowerCase();
+  const keyword = scheme === "socks5" ? "SOCKS5"
+    : scheme === "socks4" ? "SOCKS4"
+    : scheme === "https" ? "HTTPS" : "PROXY";
+  const host = String(p.host || "127.0.0.1");
+  const port = Number(p.port);
+  return keyword + " " + host + ":" + port;
+}
+
+function classifyProxyProvider(info, port) {
+  const i = info || {};
+  const org = String(i.org || i.isp || "");
+  const domain = String(i.domain || "");
+  const hostname = String(i.hostname || "");
+  const text = (org + " " + domain + " " + hostname).toLowerCase();
+  // Known local ports first: these carry their own client identity even when
+  // the egress ISP is a shared transit provider such as Fastly/Mozilla.
+  const knownPorts = {
+    10808: "Aegis/VPN failover (Arman > Vista > WARP)",
+    10810: "Arman VPN",
+    11810: "Vista VPN",
+    9060: "Aether WARP",
+    9061: "Aether WARP",
+    18081: "Aegis Residential bridge"
+  };
+  if (knownPorts[Number(port)]) return knownPorts[Number(port)];
+  if (hostname && /\.vpn\.firefox\.com$/i.test(hostname)) return "Mozilla VPN (Firefox VPN)";
+  if (text.includes("mozilla") || text.includes("firefox")) return "Mozilla VPN (Firefox VPN)";
+  if (text.includes("cloudflare") || text.includes("warp")) return "Cloudflare WARP";
+  const isResidentialIsp = String(i.connType || "") === "isp" ||
+    /\.(ne\.jp|bbiq\.jp|home\.ne\.jp|comcast\.net|verizon\.net|cox\.net|ppp\.)/i.test(hostname) ||
+    /j:com|qtnet|sony network|nuro|softbank|docomo|kddi|biglobe|so-net|home\.ne/i.test(org) ||
+    /\.(ne\.jp|bbiq\.jp|home\.ne\.jp)$/i.test(domain);
+  if (isResidentialIsp) return "Residential VPN (ISP exit)";
+  if (org) return org;
+  if (i.countryCode) return "Local proxy (" + i.countryCode + ")";
+  return "Unknown provider";
+}
+
+async function probeExitViaPac(proxyCfg, fallbackDirective) {
+  const directive = pacDirectiveForProxy(proxyCfg);
+  const pac = "function FindProxyForURL(url, host) {\n" +
+    "  if (host === \"ipwho.is\" || host === \"ipinfo.io\") return \"" + directive + "\";\n" +
+    "  return \"" + fallbackDirective + "\";\n" +
+    "}";
+  try {
+    selfProxyWriteAt = Date.now();
+    await chrome.proxy.settings.set({
+      value: { mode: "pac_script", pacScript: { data: pac, mandatory: false } },
+      scope: "regular"
+    });
+    selfProxyWriteAt = Date.now();
+  } catch (e) {
+    return null;
+  }
+  try {
+    const ctl = new AbortController();
+    const to = setTimeout(() => ctl.abort(), VPN_SCAN_EXIT_TIMEOUT_MS);
+    try {
+      const r = await fetch("https://ipwho.is/", { signal: ctl.signal, cache: "no-store" });
+      if (r && r.ok) {
+        const d = await r.json();
+        if (d && d.success !== false && d.ip && d.country_code) {
+          const conn = d.connection || {};
+          return {
+            ip: d.ip, countryCode: d.country_code, country: d.country, city: d.city,
+            region: d.region, isp: conn.isp || conn.org || "", domain: conn.domain || "",
+            connType: conn.type || "", org: conn.org || "", hostname: ""
+          };
+        }
+      }
+    } finally {
+      clearTimeout(to);
+    }
+    // Fallback provider (ipinfo gives hostname + org, useful for provider id).
+    const ctl2 = new AbortController();
+    const to2 = setTimeout(() => ctl2.abort(), 4000);
+    try {
+      const r2 = await fetch("https://ipinfo.io/json", { signal: ctl2.signal, cache: "no-store" });
+      if (r2 && r2.ok) {
+        const d2 = await r2.json();
+        if (d2 && d2.ip && d2.country) {
+          return {
+            ip: d2.ip, countryCode: d2.country, country: d2.country, city: d2.city,
+            region: d2.region, isp: d2.org || "", domain: "", connType: "",
+            org: d2.org || "", hostname: d2.hostname || ""
+          };
+        }
+      }
+    } finally {
+      clearTimeout(to2);
+    }
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function deepScanProxyPorts(opts = {}) {
+  const start = Number(opts.start) || 32768;
+  // A full 32768-60999 sweep is too slow in Chrome because the browser limits
+  // concurrent connections per host; default to the first 8k ephemeral ports
+  // and accept an explicit range for a wider scan.
+  const end = Number(opts.end) || Math.min(60999, start + 8191);
+  const found = [];
+  let next = start;
+  const workers = 256;
+  const deadline = Date.now() + (Number(opts.budgetMs) || 20000);
+  const worker = async () => {
+    while (next <= end && Date.now() < deadline) {
+      const port = next++;
+      const ctl = new AbortController();
+      const to = setTimeout(() => ctl.abort(), 250);
+      try {
+        const r = await fetch("http://127.0.0.1:" + port + "/",
+          { method: "GET", signal: ctl.signal, redirect: "manual", cache: "no-store" });
+        const ct = r && r.headers && typeof r.headers.get === "function" ? (r.headers.get("content-type") || "") : "";
+        if (r && (r.status === 400 || r.status === 407) && !/html|json/i.test(ct)) found.push(port);
+      } catch (e) {
+        // closed port / SOCKS-only: SOCKS-only listeners are covered by the
+        // known-port list (9060 etc.) instead of scanning ephemeral range.
+      } finally {
+        clearTimeout(to);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: workers }, () => worker()));
+  return found;
+}
+
+async function scanLocalVpnPorts(opts = {}) {
+  if (proxyScanActive) return { ok: false, error: "A port scan is already running", ports: [] };
+  // Remember the active route so we can restore it exactly (not just {mode:system}).
+  await appliedStateReady;
+  const shadowModeBefore = appliedProxyMode;
+  const shadowPacBefore = appliedPacData;
+  const settings = await getSettings();
+  let originalProxy = null;
+  try {
+    const cur = await chrome.proxy.settings.get({ incognito: false });
+    if (cur && cur.levelOfControl === "controlled_by_other_extensions") {
+      return { ok: false, error: "Another extension controls the browser proxy; close it before scanning", ports: [] };
+    }
+    if (cur && cur.value) originalProxy = cur.value;
+  } catch (e) {}
+  // If the current chrome.proxy value is already missing or was overwritten,
+  // restore from the extension's own applied shadow (mode + PAC text).
+  if (!originalProxy || !originalProxy.mode) {
+    if (shadowModeBefore === "pac_script" && shadowPacBefore) {
+      originalProxy = { mode: "pac_script", pacScript: { data: shadowPacBefore, mandatory: true } };
+    } else if (proxyIsRoute(settings, {})) {
+      originalProxy = { mode: "pac_script", pacScript: { data: buildPacScript(settings.proxy, settings.bypass || [], compatSitesFor(settings.spoof)), mandatory: true } };
+    } else {
+      originalProxy = { mode: "system" };
+    }
+  }
+  proxyScanActive = true;
+  const startedAt = Date.now();
+  try {
+    const candidates = new Set();
+    for (const p of LOCAL_PROXY_PORTS) candidates.add(Number(p));
+    for (const p of RESIDENTIAL_KNOWN_PORTS) candidates.add(Number(p));
+    if (lastResidentialProxy && lastResidentialProxy.port) candidates.add(Number(lastResidentialProxy.port));
+    try {
+      const cached = await chrome.storage.session.get(RESIDENTIAL_PROXY_CACHE_KEY);
+      if (cached && cached[RESIDENTIAL_PROXY_CACHE_KEY]) candidates.add(Number(cached[RESIDENTIAL_PROXY_CACHE_KEY]));
+    } catch (e) {}
+    if (settings.proxy && Number(settings.proxy.port)) candidates.add(Number(settings.proxy.port));
+    if (opts.deep) {
+      const deepFound = await deepScanProxyPorts(opts.deepRange || {});
+      for (const p of deepFound) candidates.add(Number(p));
+    }
+    const sortedPorts = [...candidates].filter((p) => Number.isFinite(p) && p >= 1 && p <= 65535).sort((a, b) => a - b);
+    const KNOWN_SOCKS_ONLY = new Set([9060, 1080, 9050]);
+    const liveCandidates = [];
+    await Promise.all(sortedPorts.map(async (port) => {
+      const ctl = new AbortController();
+      const to = setTimeout(() => ctl.abort(), VPN_SCAN_ORIGIN_TIMEOUT_MS);
+      try {
+        const r = await fetch("http://127.0.0.1:" + port + "/",
+          { method: "GET", signal: ctl.signal, redirect: "manual", cache: "no-store" });
+        const ct = r && r.headers && typeof r.headers.get === "function" ? (r.headers.get("content-type") || "") : "";
+        if (r && (r.status === 400 || r.status === 407) && !/html|json/i.test(ct)) {
+          liveCandidates.push({ port, httpStatus: r.status, http: true });
+        } else if (r && r.status === 200 && /^text\/plain/i.test(ct)) {
+          liveCandidates.push({ port, httpStatus: r.status, http: true });
+        }
+      } catch (e) {
+        // TypeError/abort may be a SOCKS-only listener; test known SOCKS ports.
+        if (KNOWN_SOCKS_ONLY.has(port)) liveCandidates.push({ port, http: false, socksOnly: true });
+      } finally {
+        clearTimeout(to);
+      }
+    }));
+    liveCandidates.sort((a, b) => a.port - b.port);
+
+    const fallbackDirective = (settings.tunnel?.mode === "proxy" && proxyConfigValid(settings.proxy))
+      ? pacDirectiveForProxy(settings.proxy)
+      : "DIRECT";
+    const ports = [];
+    for (const item of liveCandidates) {
+      const port = item.port;
+      const schemes = item.http ? ["http", "socks5"] : ["socks5", "socks4", "http"];
+      let exit = null, usedScheme = null, latencyMs = null;
+      for (const scheme of schemes) {
+        const t0 = Date.now();
+        const got = await probeExitViaPac({ scheme, host: "127.0.0.1", port }, fallbackDirective);
+        if (got) { exit = got; usedScheme = scheme; latencyMs = Date.now() - t0; break; }
+        // A mixed port that rejects HTTP exit probing but works via SOCKS5 is
+        // covered by the next iteration; stop early only after socks5.
+        if (item.http && scheme === "http") continue;
+      }
+      if (!exit) continue;
+      const provider = classifyProxyProvider({
+        org: exit.org, isp: exit.isp, domain: exit.domain,
+        connType: exit.connType, hostname: exit.hostname
+      }, port);
+      ports.push({
+        port,
+        host: "127.0.0.1",
+        scheme: usedScheme,
+        protocols: item.http ? ["http", "socks5"] : ["socks5"],
+        ip: exit.ip || null,
+        country: exit.countryCode || null,
+        countryName: exit.country || null,
+        city: exit.city || null,
+        region: exit.region || null,
+        provider,
+        org: exit.isp || exit.org || null,
+        latencyMs,
+        isIran: exit.countryCode === "IR",
+        isResidential: /Residential/i.test(provider),
+        timestamp: Date.now()
+      });
+    }
+    ports.sort((a, b) => (a.isIran ? 1 : 0) - (b.isIran ? 1 : 0) || a.port - b.port);
+    return { ok: true, ports, tookMs: Date.now() - startedAt };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message ? e.message : e), ports: [] };
+  } finally {
+    try {
+      selfProxyWriteAt = Date.now();
+      await chrome.proxy.settings.set({ value: originalProxy, scope: "regular" });
+      selfProxyWriteAt = Date.now();
+      // Keep the shadow in sync with the restored proxy state.
+      appliedProxyMode = originalProxy && originalProxy.mode || "system";
+      appliedPacData = originalProxy && originalProxy.mode === "pac_script" && originalProxy.pacScript
+        ? originalProxy.pacScript.data : null;
+      persistAppliedProxy();
+    } catch (e) {}
+    proxyScanActive = false;
+  }
 }
 
 async function probeLocalProxyPorts() {
@@ -2811,25 +3113,42 @@ async function applyAllInner(settings, trigger = "init", probeMeasuredExit = nul
     try {
       residentialProxyDetected = await detectResidentialProxyPort({ allowScan: false });
       if (!residentialProxyDetected) {
-        // No hinted port answered: run a bounded background scan, then pick up
-        // the result on a later apply (or via its own re-apply when found).
-        try { detectResidentialProxyPort({ allowScan: true, scanBudgetMs: 1500 }).catch(() => {}); } catch (e) {}
+        // No hinted port answered: run a bounded background scan (resumable
+        // across applies). When it finds the forwarder, it re-applies proxy
+        // mode on the fresh port itself; otherwise the next apply continues.
+        try { detectResidentialProxyPort({ allowScan: true, scanBudgetMs: 2000 }).catch(() => {}); } catch (e) {}
       }
       if (residentialProxyDetected && residentialProxyDetected.port) {
         const savedPort = Number(proxy.port);
         const savedHost = String(proxy.host || "").trim().toLowerCase();
+        const savedScheme = String(proxy.scheme || "").toLowerCase();
+        const isLoopback = savedHost === "127.0.0.1" || savedHost === "localhost" || savedHost === "::1";
+        const pinned = proxy.pinned === true;
         const targetScheme = residentialProxyDetected.scheme || "http";
-        // PROXY mode is explicitly backed by Residential VPN: whenever the live
-        // Residential forwarder (or its bridge) is found, use it, even if the
-        // old saved port is another local proxy (10808 etc). Persist the new
-        // endpoint so popup/options and the next apply agree.
-        if (savedHost !== "127.0.0.1" || savedPort !== residentialProxyDetected.port || String(proxy.scheme) !== targetScheme) {
-          proxy = { ...proxy, scheme: targetScheme, host: "127.0.0.1", port: residentialProxyDetected.port };
-          try {
-            const updated = { ...settings, proxy };
-            selfSettingsWriteAt = Date.now();
-            await chrome.storage.local.set({ [SETTINGS_KEY]: updated });
-          } catch (e) {}
+        // A user-pinned local choice from the scanner/manual config wins as
+        // long as it is alive. If it is dead, or nothing was pinned, fall back
+        // to the live Residential forwarder.
+        let keepPinned = false;
+        if (pinned && isLoopback && savedPort) {
+          if (savedScheme === "socks5" || savedScheme === "socks4") {
+            keepPinned = true; // SOCKS-only listeners do not answer the HTTP probe
+          } else {
+            keepPinned = await probeAnyLocalProxyAlive(savedPort, 400);
+          }
+        }
+        if (!keepPinned) {
+          // PROXY mode is explicitly backed by Residential VPN: whenever the live
+          // Residential forwarder is found, use it, even if the old saved port is
+          // another local proxy (10808 etc). Persist the new endpoint so the
+          // popup/options and the next apply agree.
+          if (savedHost !== "127.0.0.1" || savedPort !== residentialProxyDetected.port || savedScheme !== targetScheme || pinned) {
+            proxy = { ...proxy, scheme: targetScheme, host: "127.0.0.1", port: residentialProxyDetected.port, pinned: false };
+            try {
+              const updated = { ...settings, proxy };
+              selfSettingsWriteAt = Date.now();
+              await chrome.storage.local.set({ [SETTINGS_KEY]: updated });
+            } catch (e) {}
+          }
         }
         // Keep the in-memory settings in step with the persisted proxy so the
         // PAC and the route key built below use the live Residential endpoint.
@@ -4441,6 +4760,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: true, quality });
           break;
         }
+        case "SCAN_VPN_PORTS": {
+          const result = await scanLocalVpnPorts({ deep: msg.deep === true, deepRange: msg.deepRange || null });
+          sendResponse(result);
+          break;
+        }
         case "SCAN_LOCAL_PROXY": {          const ports = await probeLocalProxyPorts();
           sendResponse({
             ok: true,
@@ -4599,6 +4923,7 @@ if (chrome.proxy && chrome.proxy.settings && chrome.proxy.settings.onChange &&
     chrome.proxy.settings.onChange.addListener(async () => {
       // Our own chrome.proxy.settings.set(...) calls fire this event too; skip
       // them so a settings apply does not trigger an extra network probe.
+      if (proxyScanActive) return;
       if (Date.now() - selfProxyWriteAt < 1500) return;
       try {
         const settings = await getSettings();
@@ -4712,6 +5037,7 @@ let selfProxyWriteAt = 0;
 let lastProxyReconcileAt = 0;
 
 async function noteProxyFailure() {
+  if (proxyScanActive) return;
   const now = Date.now();
   if (now - lastProxyFailureAt < 3000) return;
   lastProxyFailureAt = now;
@@ -4767,6 +5093,7 @@ if (chrome.webRequest && chrome.webRequest.onErrorOccurred &&
 // block goes up on the spot. The block rule is evaluated by DNR, not by the
 // PAC, so it still stops the request that the PAC just sent DIRECT.
 async function sealNow(reason) {
+  if (proxyScanActive) return;
   // Serialised with applyAll/probeCycle (see noteProxyFailure).
   return withStateLock(async () => {
     const settings = await getSettings();
@@ -5133,6 +5460,9 @@ function __hooks() {
     rememberQuickSpoofCfg,
     detectResidentialProxyPort,
     probePortHttpProxy,
+    scanLocalVpnPorts,
+    classifyProxyProvider,
+    pacDirectiveForProxy,
     SELF_SETTINGS_ECHO_MS,
     MODE_SWITCH_PROBE_TIMEOUT_MS,
     get selfSettingsWriteAt() { return selfSettingsWriteAt; }

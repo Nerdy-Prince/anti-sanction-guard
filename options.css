@@ -417,6 +417,64 @@
 .tunnel-mode-radio-compact:checked + .tunnel-mode-btn-compact .tunnel-mode-indicator::after { transform: scale(1); }
 
 /* ================================================================
+   SYSTEM VPN PORT SCANNER LIST
+   ================================================================ */
+.vpn-port-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+.vpn-port-list[hidden] { display: none; }
+.vpn-port-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  min-width: 0;
+}
+.vpn-port-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.vpn-port-title {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--cyan);
+  direction: ltr;
+  unicode-bidi: isolate;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.vpn-port-meta {
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.vpn-port-tag {
+  flex: none;
+  padding: 2px 7px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  white-space: nowrap;
+}
+.vpn-port-btn { flex: none; }
+
+/* ================================================================
    NOTE + ACTIONS
    ================================================================ */
 

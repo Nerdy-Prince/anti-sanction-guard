@@ -1567,6 +1567,30 @@ async function main() {
       "GET_CACHED_SPOOF_CFG returns a complete spoof config without network round trip");
   }
 
+  console.log("system VPN port scanner");
+  {
+    // Provider classification: known local ports keep their client identity;
+    // a Mozilla hostname names Mozilla; a JP ISP names Residential.
+    ok(hooks.classifyProxyProvider({ hostname: "ip-1-2-3-4.vpn.firefox.com", org: "Fastly, Inc." }, 55555) === "Mozilla VPN (Firefox VPN)",
+      "classifyProxyProvider recognizes Mozilla VPN from hostname");
+    ok(hooks.classifyProxyProvider({ org: "Cloudflare, Inc." }, 55555) === "Cloudflare WARP",
+      "classifyProxyProvider recognizes Cloudflare WARP from org");
+    ok(hooks.classifyProxyProvider({ org: "KDDI CORPORATION", hostname: "foo.ppp.bbiq.jp", connType: "" }, 55555) === "Residential VPN (ISP exit)",
+      "classifyProxyProvider recognizes JP residential ISP exit");
+    ok(hooks.classifyProxyProvider({ org: "Fastly, Inc." }, 10810) === "Arman VPN",
+      "classifyProxyProvider labels known Arman port");
+    ok(hooks.classifyProxyProvider({ org: "Fastly, Inc." }, 11810) === "Vista VPN",
+      "classifyProxyProvider labels known Vista port");
+    ok(hooks.classifyProxyProvider({ org: "Fastly, Inc." }, 9060) === "Aether WARP",
+      "classifyProxyProvider labels known Aether WARP port");
+    ok(hooks.pacDirectiveForProxy({ scheme: "socks5", host: "127.0.0.1", port: 9060 }) === "SOCKS5 127.0.0.1:9060",
+      "PAC directive uses SOCKS5 keyword for socks5");
+    ok(hooks.pacDirectiveForProxy({ scheme: "http", host: "127.0.0.1", port: 39975 }) === "PROXY 127.0.0.1:39975",
+      "PAC directive uses PROXY keyword for http");
+    ok(typeof hooks.scanLocalVpnPorts === "function",
+      "scanLocalVpnPorts is exported for the options scanner");
+  }
+
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");
   if (failures) process.exit(1);
 }

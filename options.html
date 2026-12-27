@@ -239,6 +239,16 @@
               </div>
             </div>
 
+            <div class="ctrl">
+              <span class="ctrl-label">SYSTEM VPN PORT SCANNER</span>
+              <div class="ctrl-line">
+                <button class="btn btn-mini" id="optScanVpnPorts" type="button">SCAN VPN PORTS</button>
+                <button class="btn btn-mini" id="optScanVpnPortsDeep" type="button">DEEP SCAN</button>
+                <span class="ctrl-hint" id="optScanVpnStatus" role="status" aria-live="polite">پورت‌های محلی فعال (HTTP / SOCKS5 / mixed) را پیدا می‌کند، کشور و پروایدر خروجی هرکدام را می‌سنجد و برای اتصال نشان می‌دهد.</span>
+              </div>
+              <div id="optVpnPortList" class="vpn-port-list" hidden></div>
+            </div>
+
             <div class="row-2">
               <div class="ctrl">
                 <span class="ctrl-label">USERNAME</span>
