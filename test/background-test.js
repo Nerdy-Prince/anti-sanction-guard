@@ -1460,6 +1460,25 @@ async function main() {
     const afterRt = await hooks.getRuntime();
     ok((afterRt.failCount || 0) === beforeCount + 1 && afterRt.tunnelState === "down",
       "when this extension owns the proxy in proxy mode, proxy-config-error still seals fail-closed");
+    // Non-strict mode: transient per-request proxy errors must NOT flip the
+    // tunnel state (that was causing an up/down flap + repeated "Tunnel
+    // Restored" notifications on slow residential exits).
+    env.store.settings = {
+      ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS)),
+      tunnel: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.tunnel)), mode: "proxy", failTolerance: 1, notify: true },
+      advanced: { ...JSON.parse(JSON.stringify(hooks.DEFAULT_SETTINGS.advanced)), strictMode: false }
+    };
+    env.setProxyLevel("controlled_by_this_extension");
+    env.store.runtime = { ...(env.store.runtime || {}), tunnelState: "up", failCount: 0, lastProbeError: null };
+    await tick();
+    await new Promise((r) => setTimeout(r, 60));
+    const notifyBefore = env.notifications.length;
+    await hooks.noteProxyFailure();
+    await hooks.sealNow("proxy-config-error");
+    await tick();
+    const afterSoft = await hooks.getRuntime();
+    ok(afterSoft.tunnelState === "up" && env.notifications.length === notifyBefore,
+      "non-strict: transient proxy errors do not flap the tunnel down or notify");
     env.setProxyLevel("controlled_by_this_extension");
     systemTunnelActive = true;
     fetchMode = "up";

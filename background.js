@@ -1839,7 +1839,12 @@ async function probeExitEndpoints(timeoutMs = EXIT_PROBE_TIMEOUT_MS, opts = {}) 
   });
   let results;
   if (useQuick) {
-    const quickTmo = Math.min(timeoutMs, opts.lean ? 1500 : 2200);
+    // A quick pass on a proven tunnel must be patient enough for a chained
+    // residential exit (one hop to the HTTP forwarder + TLS handshake to the
+    // provider): measured 3-4.5s through 39975 while lean mode capped it at
+    // 2.2s, turning a healthy slow tunnel into a timeout -> full probe ->
+    // failure flap. 4.5s is still well below the 6s full probe.
+    const quickTmo = Math.min(timeoutMs, opts.lean ? 3500 : 4500);
     results = await runQuickEarly(quickEps, quickTmo);
   } else {
     results = await runAll(EXIT_ENDPOINTS, timeoutMs);
@@ -1848,7 +1853,9 @@ async function probeExitEndpoints(timeoutMs = EXIT_PROBE_TIMEOUT_MS, opts = {}) 
   let iran = withCountry.filter((r) => r.countryCode === "IR");
   if (useQuick) {
     // Need at least two agreeing non-IR answers to trust a quick pass (one
-    // provider can be stale/wrong). Anything else => full probe.
+    // provider can be stale/wrong). Anything else => full probe. If the
+    // providers disagree, a full pass with the standard deadline can still
+    // confirm a foreign exit instead of treating one slow provider as "down".
     const nonIr = withCountry.filter((r) => r.countryCode !== "IR");
     const agree = nonIr.length >= 2 && nonIr[0].countryCode === nonIr[1].countryCode;
     if (iran.length || !agree) {
@@ -3968,11 +3975,15 @@ async function probeCycleInner() {
     // failTolerance, or traffic keeps leaving on the real IP for one more probe
     // interval while the popup still reads "up".
     const immediate = extra.realIpLeak === true;
+    const wasAlreadyDown = rt.tunnelState === "down";
     if ((immediate || rt.failCount >= failTolerance) && killSwitch && hasRoute) {
       rt.tunnelState = "down";
       await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+      if (tunnel.notify && !wasAlreadyDown) {
+        rt.downNotifiedAt = Date.now();
+      }
       await setRuntime(rt);
-      if (tunnel.notify) {
+      if (tunnel.notify && !wasAlreadyDown) {
         chrome.notifications.create("asg-killswitch", {
           type: "basic",
           iconUrl: "icons/icon48.png",
@@ -3997,10 +4008,11 @@ async function probeCycleInner() {
   // called directly because probeCycle already holds the state lock.
   const recordSuccess = async (exitInfo, extra = {}) => {
     const wasDown = rt.tunnelState === "down";
+    const shouldNotifyRestore = wasDown && !!rt.downNotifiedAt;
     await applyAllInner(settings, usingPac ? "probe-success" : "vpn-probe",
       { ...exitInfo, source: usingPac ? "probe-success" : "vpn-probe" },
-      { failCount: 0, lastProbeError: null, realIpLeak: false, ...extra });
-    if (wasDown) await notifyRestore();
+      { failCount: 0, lastProbeError: null, realIpLeak: false, downNotifiedAt: null, ...extra });
+    if (shouldNotifyRestore) await notifyRestore();
   };
 
   // ── PROXY (PAC) ROUTE ─────────────────────────────────────────────────
@@ -5065,9 +5077,21 @@ async function noteProxyFailure() {
     rt.failCount = (rt.failCount || 0) + 1;
     rt.lastProbeError = "proxy-error";
     if (rt.failCount >= failTolerance) {
-      rt.tunnelState = "down";
-      console.warn("[ASG] Proxy failure seen on a document - sealing the tunnel");
-      await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+      if (adv.strictMode === true) {
+        // Strict mode: zero tolerance on a confirmed proxy error is explicit
+        // user policy, so seal immediately as before.
+        rt.tunnelState = "down";
+        console.warn("[ASG] Proxy failure seen on a document - sealing the tunnel");
+        await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+      } else {
+        // Normal mode: proxy errors on individual documents are common on slow
+        // residential exits (one page load times out -> ERR_PROXY_CONNECTION_FAILED).
+        // Counting them toward a seal here caused a down/up flap every probe
+        // cycle (and a "Tunnel Restored" notification each time) even though the
+        // tunnel itself was healthy. Let the probe cycle confirm real outages;
+        // the mandatory PAC already fails closed per request.
+        rt.proxyErrorCount = (rt.proxyErrorCount || 0) + 1;
+      }
     }
     await setRuntime(rt);
   });
@@ -5124,8 +5148,20 @@ async function sealNow(reason) {
     rt.failCount = (rt.failCount || 0) + 1;
     rt.lastProbeError = reason;
     if (rt.failCount >= failTolerance) {
-      rt.tunnelState = "down";
-      await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+      if (adv.strictMode === true) {
+        // Strict mode: user explicitly asked for zero tolerance on a confirmed
+        // proxy error -> seal immediately.
+        rt.tunnelState = "down";
+        await setBlock(true, settings.bypass, compatSitesFor(settings.spoof));
+      } else {
+        // Normal mode: onProxyError fires for individual requests (slow
+        // residential exits routinely time out one connection). Do not flip the
+        // whole tunnel "down" here - that caused an up/down flap every probe
+        // cycle with repeated restore notifications. The probe cycle confirms
+        // real outages and seals fail-closed; the mandatory PAC already refuses
+        // DIRECT fallback for the failed request.
+        rt.proxyConfigErrorCount = (rt.proxyConfigErrorCount || 0) + 1;
+      }
     }
     await setRuntime(rt);
   });
