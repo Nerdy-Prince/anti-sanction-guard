@@ -17,6 +17,13 @@ Route Chrome through a proxy you choose, or monitor an existing system VPN. The 
 
 **راهنمای سریع:** آدرس پروکسی محلی کلاینت را در PORT بچسبانید. بعد از بررسی، CONNECT را بزنید و منتظر تأیید مسیر خروج بمانید. اگر پورت تغییر کرد، آدرس جدید را دوباره وارد کنید.
 
+
+### Real-world compatibility
+
+The project has been user-tested with **Muse (میوز)**, **Claude**, and **ChatGPT** with no observed leaks reported. **The exit IP must be correct** for your selected proxy/VPN before relying on this result; an incorrect or mismatched exit IP can break site access or defeat the intended geo alignment. This is a practical compatibility report, not a guarantee for every network or future site update.
+
+**فارسی:** بر اساس تست واقعی کاربر، افزونه روی **میوز (Muse)**، **Claude** و **ChatGPT** تست شده و نشتی مشاهده نشده است. **IP خروجی باید درست و مطابق مسیر انتخابی باشد**؛ در غیر این صورت دسترسی به سایت یا نتیجهٔ مورد انتظار ممکن است برقرار نشود. این یک گزارش سازگاری عملی است، نه تضمین برای همهٔ شبکه‌ها یا تغییرات آیندهٔ سایت‌ها.
+
 Built by [@Nerdy-Prince](https://github.com/Nerdy-Prince) · [License](LICENSE)
 
 ### Earlier changes in v3.5
