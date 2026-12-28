@@ -1,3 +1,7 @@
+# <img src=".github/np/logo.svg" width="44" height="44" align="absmiddle" alt=""> AntiSanction Guard for Chrome
+
+Choose a proxy and check which IP address websites see. The optional kill switch blocks browser traffic if your proxy connection drops.
+
 ![AntiSanction Guard — Proxy controls for Chrome](.github/np/banner.png)
 
 <p align="center">
