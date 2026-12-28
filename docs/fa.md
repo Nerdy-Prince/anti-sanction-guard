@@ -35,6 +35,6 @@
 
 طبق گزارش کاربر، در آزمایش **میوز (Muse)**، **Claude** و **ChatGPT** با آی‌پی خروجی درست، نشتی مشاهده نشده است. این نتیجه تضمینی برای همهٔ شبکه‌ها یا نسخه‌های مرورگر نیست.
 
-[یادداشت انتشار](v3.6.0.md) · [گزارش مشکل](https://github.com/Nerdy-Prince/anti-sanction-guard/issues) · [مجوز](../LICENSE)
+[یادداشت انتشار](v3.6.1.md) · [گزارش مشکل](https://github.com/Nerdy-Prince/anti-sanction-guard/issues) · [مجوز](../LICENSE)
 
 </div>

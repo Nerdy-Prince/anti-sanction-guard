@@ -16,7 +16,14 @@ def render(svg):
 
 
 mark = render((ROOT / 'guard.svg').read_text())
-for size in (16, 32, 48, 128):
+# Toolbar variant: one-pixel keyline, solid fill and a pixel-aligned crossbar.
+small = render('''<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 16 16">
+<path fill="#48f4d2" stroke="#071a30" stroke-linejoin="round" d="M8 .5 15.5 3V7Q15.5 12 8 15.5Q.5 12 .5 7V3Z"/>
+<path fill="#071a30" fill-rule="evenodd" d="M7 3H9L13 11H10.5L10 10H6L5.5 11H3Z M8 5.5 6.9 8H9.1Z"/>
+</svg>''')
+for size in (16, 20, 24, 28, 32, 40):
+    small.resize((size, size), Image.Resampling.LANCZOS).save(ROOT / f'icon{size}.png')
+for size in (48, 128):
     mark.resize((size, size), Image.Resampling.LANCZOS).save(ROOT / f'icon{size}.png')
 
 # Offset topographic curves frame the wordmark without external resources.
