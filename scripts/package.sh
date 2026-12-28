@@ -14,9 +14,9 @@ rm -f "$OUT"
 
 zip -rq "$OUT" \
   manifest.json background.js popup.html popup.css popup.js \
-  options.html options.css options.js theme.css theme.js \
+  options.html options.css options.js signature.css theme.css theme.js \
   spoof.js inject-loader.js webrtc_replacement.js icons/icon*.png \
-  README.md LICENSE docs/port-guide.mp4 docs/port-guide.png docs/v3.6.0.md docs/demo.mp4 \
+  README.md LICENSE docs/fa.md docs/banner.png docs/port-guide.mp4 docs/port-guide.png docs/v3.6.0.md docs/demo.mp4 \
   -x '*.DS_Store'
 
 echo "built: $OUT ($(du -h "$OUT" | cut -f1))"

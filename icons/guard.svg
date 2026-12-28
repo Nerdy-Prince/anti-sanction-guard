@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128">
+  <title>AntiSanction Guard</title>
+  <defs>
+    <linearGradient id="sea" x2=".75" y2="1">
+      <stop stop-color="#abffe0"/><stop offset=".52" stop-color="#39efd1"/><stop offset="1" stop-color="#26b6ff"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#sea)" stroke="#081c30" stroke-width="5" stroke-linejoin="round" d="M64 4 118 23V53Q118 99 64 124Q10 99 10 53V23Z"/>
+  <path fill="#081c30" d="M24 74 56 28Q64 17 72 28L104 74Q101 82 94 89L64 47 34 89Q27 82 24 74Z"/>
+  <circle fill="#081c30" cx="64" cy="84" r="11"/>
+</svg>
