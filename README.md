@@ -1,4 +1,4 @@
-![AntiSanction Guard — Choose your route. Check your exit IP.](docs/banner.png)
+![AntiSanction Guard — Proxy controls for Chrome](.github/np/banner.png)
 
 <p align="center">
   <a href="https://github.com/Nerdy-Prince/anti-sanction-guard/releases/latest"><strong>Download</strong></a> &nbsp; · &nbsp;
@@ -48,3 +48,6 @@ A user reported no observed leaks while testing **Muse (میوز)**, **Claude** 
 Run `npm ci` and `npm test` from the repository root. Build an unpacked extension ZIP with `bash scripts/package.sh`. When reporting a problem, include your Chrome version, proxy protocol and steps to reproduce. Remove addresses, credentials and identifying screenshots first.
 
 [Release notes](docs/v3.6.1.md) · [Report an issue](https://github.com/Nerdy-Prince/anti-sanction-guard/issues) · [License: MITNC-1.0](LICENSE) · [Nerdy Prince](https://github.com/Nerdy-Prince)
+
+
+[GitHub](https://github.com/Nerdy-Prince) · [X](https://x.com/Nerdy_Prince1) · [Star this project](https://github.com/Nerdy-Prince/anti-sanction-guard/stargazers)
