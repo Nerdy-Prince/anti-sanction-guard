@@ -1,21 +1,25 @@
-# AntiSanction Guard v3
+# AntiSanction Guard · v3.6.0
 
-![AntiSanction Guard v3 — popup main flow](docs/demo.gif)
+Route Chrome through a proxy you choose, or monitor an existing system VPN. The extension distinguishes the **selected route** from the **verified exit**. Iranian domains are routed directly by design.
 
-A **Manifest V3 Chrome extension** that runs a **SOCKS5 / SOCKS4 / HTTP / HTTPS** proxy across the whole browser with a **fail-closed kill-switch**, auto-detects the **exit country / city / coordinates**, aligns **timezone, language and geolocation** with the exit node, blocks WebRTC/DNS/Canvas/WebGL/AudioContext leaks, adds **per-install fingerprint noise**, reports an **exit-node quality check** (registered country, registry name, owner), and keeps **Iranian domains always DIRECT**.
+[Download v3.6.0](https://github.com/Nerdy-Prince/anti-sanction-guard/releases/tag/v3.6.0) · [Release notes](docs/v3.6.0.md) · [Install](#install-unpacked)
 
-[▶ Watch the 10s main-flow clip (MP4)](docs/demo.mp4)
+[![Illustrated guide: paste the local address into PORT, then review the scheme, host and port](docs/port-guide.png)](docs/port-guide.mp4)
 
-> Built by **[@Nerdy-Prince](https://github.com/Nerdy-Prince)** — Nerdy Prince security architecture and visual identity.
-> **Version 3.5.0** · MITNC-1.0 (MIT + NO CLAUDE) licensed · no telemetry, no remote calls beyond the public probe/geo endpoints listed below.
+**[▶ Watch the illustrated setup guide (MP4)](docs/port-guide.mp4)** · [Earlier popup walkthrough](docs/demo.mp4)
 
-### Highlights of v3.5 — maximum strict-site compatibility, zero coherent tells
+### Connect a local proxy
 
-A full audit-driven hardening pass (two independent fingerprint + routing audits)
-that closes every cross-view contradiction a Cloudflare / Reddit / Google bot
-check or a FingerprintJS / CreepJS probe could diff. The whole point: the browser
-looks like ONE real machine in a real place, so the only thing left that can give
-you away is the exit IP itself.
+1. Enable proxy mode in your VPN client. Copy its local proxy address, not the dashboard URL.
+2. In Options, paste it into **PORT** (example: `socks5://127.0.0.1:45678`). Alternatively, enter just the number and set the scheme and host yourself. English, Persian and Arabic digits are accepted.
+3. Choose **CHECK TYPED PORT**. The local check accepts `127.0.0.1`, `localhost` and `[::1]`. It does not change your active route. Only plain HTTP gets a listener check; other schemes stay unverified.
+4. With the extension enabled, choose **CONNECT** and wait for exit verification. If your client rotates its port, repeat with the new address. No random port discovery is provided.
+
+**راهنمای سریع:** آدرس پروکسی محلی کلاینت را در PORT بچسبانید. بعد از بررسی، CONNECT را بزنید و منتظر تأیید مسیر خروج بمانید. اگر پورت تغییر کرد، آدرس جدید را دوباره وارد کنید.
+
+Built by [@Nerdy-Prince](https://github.com/Nerdy-Prince) · [License](LICENSE)
+
+### Earlier changes in v3.5
 
 - **Kill-switch can no longer seal its own recovery probes.** The DNR allow rule
   now covers every host the engine actually probes (`api.ip.sb`, `api.country.is`

@@ -1623,7 +1623,7 @@ async function main() {
     const cHtml = hooks.classifyLocalPortResponse({ status: 200, headers: { get: (k) => k === "content-type" ? "text/html; charset=utf-8" : null } });
     ok(cHtml.alive === false && cHtml.family === "html200",
       "HTML dashboard on 10820/11820 rejected as proxy listener");
-    ok(typeof hooks.probePortAnyProxy === "function" && typeof hooks.deepScanProxyPorts === "function" && typeof hooks.probeExitViaPac === "function",
+    ok(typeof hooks.probePortAnyProxy === "function" && typeof hooks.deepScanProxyPorts === "undefined" && typeof hooks.probeExitViaPac === "function",
       "scanner internals exported for diagnostics");
   }
 
@@ -1640,7 +1640,14 @@ async function main() {
       return prevFetch(url);
     };
     const t0 = Date.now();
-    const res = await hooks.scanLocalVpnPorts({ port: 45678 });
+    const calls = [];
+    const mock = ctx.fetch;
+    ctx.fetch = async url => { calls.push(url); return mock(url); };
+    const res = await hooks.scanLocalVpnPorts({ port: 45678, deep: true });
+    const choice = await hooks.scanLocalVpnPorts({ port: 45678, scheme: "socks5" });
+    ok(choice.ports[0].scheme === "socks5" && choice.ports[0].status === "unverified", "preserve SOCKS on mixed endpoint");
+    ok(!(await hooks.scanLocalVpnPorts({ host: "example.org", port: 45678 })).ok, "reject nonlocal check");
+    ok(calls.length === 1 && calls[0] === "http://127.0.0.1:45678/", "only explicit HTTP endpoint requested");
     ctx.fetch = prevFetch;
     ok(res && res.ok === true, "scanLocalVpnPorts completes with custom port");
     ok(res.ports.some((p) => p.port === 45678 && p.scheme === "http"),

@@ -2539,48 +2539,6 @@ async function probeExitViaPac(proxyCfg, fallbackDirective) {
   }
 }
 
-async function deepScanProxyPorts(opts = {}) {
-  const start = Number(opts.start) || 32768;
-  // The Residential forwarder allocates random ephemeral ports anywhere in
-  // 32768-60999 (41055, 36361, 44565 seen). Sweeping the whole range at once
-  // stalls Chrome's per-host connection limit, so the caller can advance in
-  // chunks; without explicit end, scan from start to 60999 within the budget.
-  const end = Number(opts.end) || 60999;
-  const found = [];
-  let next = start;
-  let completed = 0;
-  const workers = Math.max(1, Math.min(256, Number(opts.workers) || 192));
-  const deadline = Date.now() + (Number(opts.budgetMs) || 15000);
-  const worker = async () => {
-    while (next <= end && Date.now() < deadline) {
-      const port = next++;
-      const ctl = new AbortController();
-      const to = setTimeout(() => ctl.abort(), Math.max(80, Number(opts.timeoutMs) || 180));
-      try {
-        const r = await fetch("http://127.0.0.1:" + port + "/",
-          { method: "GET", signal: ctl.signal, redirect: "manual", cache: "no-store" });
-        const cls = classifyLocalPortResponse(r);
-        if (cls.alive) found.push(port);
-      } catch (e) {
-        // closed port / SOCKS-only: SOCKS-only listeners are covered by the
-        // known-port list (9060 etc.) instead of scanning ephemeral range.
-      } finally {
-        completed++;
-        clearTimeout(to);
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: workers }, () => worker()));
-  return found;
-}
-
-function scanSoftwareHint(port) {
-  // A port hint only names the expected desktop app; it is never evidence that
-  // the listener is alive, is a proxy, or belongs to that vendor.
-  const known = { 10808: "Expected: multi-hop mixed inbound", 10810: "Expected: Arman VPN", 11810: "Expected: Vista VPN", 9060: "Expected: Aether SOCKS", 9061: "Expected: Aether HTTP", 18081: "Expected: local bridge" };
-  return known[Number(port)] || null;
-}
-
 async function scanLocalVpnPorts(opts = {}) {
   // Discovery is read-only: it never writes chrome.proxy or storage. Exit
   // country/provider is checked only after the user explicitly connects, so a
@@ -2590,44 +2548,21 @@ async function scanLocalVpnPorts(opts = {}) {
   scanAuthRequiredPorts.clear();
   const startedAt = Date.now();
   try {
-    await appliedStateReady;
-    const settings = await getSettings();
-    const candidates = new Map(); // port -> source list
-    const add = (port, source) => {
-      const n = Number(port);
-      if (!Number.isInteger(n) || n < 1 || n > 65535) return;
-      if (!candidates.has(n)) candidates.set(n, []);
-      if (!candidates.get(n).includes(source)) candidates.get(n).push(source);
-    };
-    for (const p of LOCAL_PROXY_PORTS) add(p, "built-in hint");
-    for (const p of seenLocalPorts) add(p, "previously seen");
-    if (lastResidentialProxy && lastResidentialProxy.port) add(lastResidentialProxy.port, "last local profile");
-    if (settings.proxy && settings.proxy.port) add(settings.proxy.port, "saved config");
-    if (Number.isInteger(Number(opts.port)) && Number(opts.port) >= 1 && Number(opts.port) <= 65535) {
-      add(opts.port, opts.onlyPort ? "entered port" : "form port");
+    const host = String(opts.host || "127.0.0.1").toLowerCase();
+    const scheme = String(opts.scheme || "http").toLowerCase();
+    if (!validPort(opts.port) || !["localhost", "127.0.0.1", "[::1]"].includes(host) || !PROXY_SCHEMES.includes(scheme)) {
+      return { ok: false, error: "Enter a local proxy address and valid port", ports: [], tookMs: 0 };
     }
-    if (opts.deep) {
-      const deepFound = await deepScanProxyPorts(opts.deepRange || {});
-      for (const p of deepFound) add(p, "optional deep sweep");
-    }
-    if (opts.onlyPort && !candidates.has(Number(opts.port))) {
-      return { ok: false, error: "Enter a valid port from 1 to 65535", ports: [], tookMs: Date.now() - startedAt };
-    }
-    const wanted = opts.onlyPort ? [Number(opts.port)] : [...candidates.keys()];
-    const explicitScheme = String(opts.scheme || "").trim().toLowerCase();
-    const savedP = settings.proxy || {};
-    const savedSame = wanted.length === 1 && Number(savedP.port) === wanted[0];
-    const fallbackScheme = PROXY_SCHEMES.includes(explicitScheme) ? explicitScheme
-      : (savedSame && PROXY_SCHEMES.includes(String(savedP.scheme || "").toLowerCase())
-        ? String(savedP.scheme).toLowerCase() : "http");
-    const timeoutMs = Math.max(80, Math.min(800, Number(opts.originTimeoutMs) || 320));
-    const results = await Promise.all(wanted.map(async (port) => {
-      const source = candidates.get(port).join(", ");
+    const port = Number(opts.port);
+    const source = "entered port";
+    const timeoutMs = 800;
+    let cls = { alive: false, family: "not-tested" };
+    // A plain HTTP request cannot verify SOCKS or TLS. Leave those to CONNECT.
+    if (scheme === "http") {
       const ctl = new AbortController();
       const to = setTimeout(() => ctl.abort(), timeoutMs);
-      let cls;
       try {
-        const r = await fetch("http://127.0.0.1:" + port + "/",
+        const r = await fetch("http://" + host + ":" + port + "/",
           { method: "GET", signal: ctl.signal, redirect: "manual", cache: "no-store", credentials: "omit" });
         cls = classifyLocalPortResponse(r);
       } catch (e) {
@@ -2648,22 +2583,18 @@ async function scanLocalVpnPorts(opts = {}) {
       } finally {
         clearTimeout(to);
       }
-      const explicitOrSaved = source.includes("entered port") || source.includes("form port") || source.includes("saved config");
-      const likelySocks = port === 9060;
-      if (!cls.alive && !(explicitOrSaved || likelySocks)) return null;
-      const authRequired = cls.family === "auth-http";
-      const scheme = cls.scheme || fallbackScheme;
-      const verified = cls.alive === true;
-      const status = authRequired ? "auth-required" : (verified ? "discovered" : "unverified");
-      const softwareHint = scanSoftwareHint(port);
-      return {
-        port, host: "127.0.0.1", scheme,
+    }
+    const authRequired = cls.family === "auth-http";
+    const verified = cls.alive === true;
+    const status = authRequired ? "auth-required" : (verified ? "discovered" : "unverified");
+    const ports = [{
+        port, host, scheme,
         // Only the protocol confirmed by this listener is declared here.
         // SOCKS5 is never claimed merely because an HTTP listener answered.
         protocols: verified && !authRequired ? [scheme] : [],
         ip: null, country: null, countryName: null, city: null, region: null,
-        provider: softwareHint || "Local listener (identity unverified)",
-        softwareHint,
+        provider: null,
+        softwareHint: null,
         networkOperator: null,
         exitCountry: null,
         exitSource: null,
@@ -2678,37 +2609,13 @@ async function scanLocalVpnPorts(opts = {}) {
         isIran: false,
         isResidential: false,
         timestamp: Date.now()
-      };
-    }));
-    const ports = results.filter(Boolean)
-      .sort((a, b) => (a.authRequired ? 1 : 0) - (b.authRequired ? 1 : 0) || a.port - b.port);
-    if (!ports.length && opts.onlyPort) {
-      return { ok: false, error: `No local proxy listener answered on port ${opts.port}. Check that the VPN client is running and the port/scheme are correct.`, ports: [], tookMs: Date.now() - startedAt };
-    }
+    }];
     return { ok: true, ports, incomplete: false, restoredActiveRoute: false, tookMs: Date.now() - startedAt };
   } catch (e) {
     return { ok: false, error: String(e && e.message ? e.message : e), ports: [], tookMs: Date.now() - startedAt };
   } finally {
     proxyScanActive = false;
   }
-}
-
-async function probeLocalProxyPorts() {
-  const found = [];
-  await Promise.all(LOCAL_PROXY_PORTS.map(async (port) => {
-    const ctl = new AbortController();
-    const t = setTimeout(() => ctl.abort(), 700);
-    try {
-      await fetch("http://127.0.0.1:" + port + "/",
-        { method: "GET", signal: ctl.signal, redirect: "manual", cache: "no-store" });
-      found.push({ port, scheme: "http" });
-    } catch (e) {
-      // refused / reset / not HTTP / timeout: no evidence of a usable service
-    } finally {
-      clearTimeout(t);
-    }
-  }));
-  return found.sort((a, b) => a.port - b.port);
 }
 
 async function getSettings() {
@@ -4956,10 +4863,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         case "SCAN_VPN_PORTS": {
           const result = await scanLocalVpnPorts({
-            deep: msg.deep === true,
-            deepRange: msg.deepRange || null,
-            port: msg.port || null,
-            onlyPort: msg.onlyPort === true,
+            host: msg.host,
+            port: msg.port,
             scheme: msg.scheme || null
           });
           sendResponse(result);
@@ -4972,15 +4877,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           try { await chrome.storage.local.remove(SEEN_LOCAL_PORTS_KEY); } catch (e) {}
           try { await chrome.storage.session.remove(RESIDENTIAL_PROXY_CACHE_KEY); } catch (e) {}
           sendResponse({ ok: true });
-          break;
-        }
-        case "SCAN_LOCAL_PROXY": {          const ports = await probeLocalProxyPorts();
-          sendResponse({
-            ok: true,
-            ports,
-            guess: true,
-            note: "A listening HTTP service answered on these local ports. Guess only: a SOCKS-only listener will not answer, an open port is not proof of a proxy, and in SYSTEM VPN mode the request may traverse the OS proxy - so treat it as weaker evidence still."
-          });
           break;
         }
         case "REFRESH_GEO": {
@@ -5703,7 +5599,6 @@ function __hooks() {
     probePortAnyProxy,
     classifyLocalPortResponse,
     probeExitViaPac,
-    deepScanProxyPorts,
     scanLocalVpnPorts,
     classifyProxyProvider,
     pacDirectiveForProxy,

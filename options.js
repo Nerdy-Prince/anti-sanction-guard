@@ -25,10 +25,6 @@
     user: document.getElementById("optUser"),
     pass: document.getElementById("optPass"),
     bypass: document.getElementById("optBypass"),
-    scanProxy: document.getElementById("optScanProxy"),
-    scanResult: document.getElementById("optScanResult"),
-    scanVpnPorts: document.getElementById("optScanVpnPorts"),
-    scanVpnPortsDeep: document.getElementById("optScanVpnPortsDeep"),
     scanVpnStatus: document.getElementById("optScanVpnStatus"),
     vpnPortList: document.getElementById("optVpnPortList"),
     checkTypedPort: document.getElementById("optCheckTypedPort"),
@@ -375,8 +371,16 @@
   }
 
   // ─── Collect UI to Config ───
+  function normalizeDigits(raw) {
+    return String(raw ?? "").trim().replace(/[۰-۹٠-٩]/g, c => String(c.charCodeAt(0) & 15));
+  }
+  function parseLocalAddress(raw) {
+    const m = /^(?:(https?|socks[45]):\/\/)?(127\.0\.0\.1|localhost|\[::1\]):([0-9]+)\/?$/i.exec(normalizeDigits(raw));
+    if (!m || !parseStrictPort(m[3])) return null;
+    return { scheme: (m[1] || "").toLowerCase(), host: m[2].toLowerCase(), port: Number(m[3]) };
+  }
   function parseStrictPort(raw) {
-    const s = String(raw == null ? "" : raw).trim();
+    const s = normalizeDigits(raw);
     if (!/^[0-9]+$/.test(s)) return null;
     const n = Number(s);
     return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
@@ -587,29 +591,6 @@
     }, 3000);
   }
 
-  // ─── Local proxy auto-detect (guess, never a verdict) ───
-  async function scanLocalProxy() {
-    if (!els.scanResult) return;
-    els.scanResult.textContent = "Scanning local ports…";
-    try {
-      const r = await chrome.runtime.sendMessage({ type: "SCAN_LOCAL_PROXY" });
-      const ports = (r && r.ports) || [];
-      if (!ports.length) {
-        els.scanResult.textContent = "سرویس HTTP محلی‌ای پیدا نشد — این فقط یک حدس است، نه اثبات. در حالت SYSTEM VPN هم قطعی نیست.";
-        return;
-      }
-      els.scanResult.textContent = "حدس: سرویس HTTP روی پورت " +
-        ports.map((p) => p.port).join(", ") +
-        " — پورت باز اثبات پروکسی نیست (و در حالت SYSTEM VPN نامطمئن‌تر است)؛ پیش از ذخیره تأیید کنید.";
-      if (ports.length === 1) {
-        els.port.value = ports[0].port;
-        els.scheme.value = "http";
-      }
-    } catch (e) {
-      els.scanResult.textContent = "Scan failed: " + (e && e.message ? e.message : e);
-    }
-  }
-
   // ─── Local port inventory / scanner (no automatic route change) ───
   const STATUS_TEXT = {
     discovered: "پروکسی محلی پاسخ داد؛ خروج فقط پس از CONNECT تأیید می‌شود",
@@ -675,26 +656,21 @@
   }
 
   function setScanBusy(busy) {
-    if (els.scanVpnPorts) els.scanVpnPorts.disabled = busy;
-    if (els.scanVpnPortsDeep) els.scanVpnPortsDeep.disabled = busy;
     if (els.checkTypedPort) els.checkTypedPort.disabled = busy;
   }
 
-  async function scanVpnPorts(deep, onlyTyped) {
+  async function scanVpnPorts() {
     if (!els.scanVpnStatus) return;
     const checked = validateFormProxy();
-    if ((onlyTyped || deep) && !checked.ok && onlyTyped) {
-      els.scanVpnStatus.textContent = checked.error;
-      renderVpnPorts([]);
+    renderVpnPorts([]);
+    if (!checked.ok || !["127.0.0.1", "localhost", "[::1]"].includes(checked.host)) {
+      els.scanVpnStatus.textContent = checked.error || "بررسی فقط برای آدرس محلی است.";
       return;
     }
+    const msg = { type: "SCAN_VPN_PORTS", host: checked.host, port: checked.port, scheme: els.scheme.value };
     setScanBusy(true);
-    els.scanVpnStatus.textContent = onlyTyped
-      ? `در حال بررسی پورت ${checked.port} بدون تغییر مسیر فعال…`
-      : deep ? "اسکن عمیق اختیاری پورت‌های محلی؛ مسیر فعال تغییر نمی‌کند…" : "بررسی فهرست محدود پورت‌های محلی؛ مسیر فعال تغییر نمی‌کند…";
+    els.scanVpnStatus.textContent = `بررسی پورت ${checked.port}…`;
     try {
-      const msg = { type: "SCAN_VPN_PORTS", deep: deep === true, port: checked.ok ? checked.port : null };
-      if (onlyTyped) { msg.onlyPort = true; msg.scheme = els.scheme.value; }
       const r = await chrome.runtime.sendMessage(msg);
       if (!r || !r.ok) {
         els.scanVpnStatus.textContent = r && r.error ? r.error : "بررسی پورت ناموفق بود (پاسخ معتبری از افزونه نرسید).";
@@ -702,14 +678,7 @@
         return;
       }
       const ports = r.ports || [];
-      if (!ports.length) {
-        els.scanVpnStatus.textContent = onlyTyped
-          ? "پروکسی محلی روی این پورت پاسخ نداد؛ روشن بودن کلاینت، شمارهٔ پورت و پروتکل را بررسی کنید."
-          : "در فهرست اولیه پاسخ پروکسی محلی دیده نشد؛ پورت واقعی کلاینت را وارد و CHECK TYPED PORT را بزنید، یا اگر فهرست کامل‌تر می‌خواهید Deep Scan را اجرا کنید.";
-        renderVpnPorts([]);
-        return;
-      }
-      els.scanVpnStatus.textContent = `${ports.length} مورد در ${Math.round((r.tookMs || 0) / 100) / 10}s · فقط پروتکل تأییدشده نمایش داده می‌شود؛ کشور و خروج پس از CONNECT سنجیده می‌شود.`;
+      els.scanVpnStatus.textContent = "پورت انتخابی شماست؛ تأیید مسیر خروج فقط پس از CONNECT انجام می‌شود.";
       renderVpnPorts(ports);
     } catch (e) {
       els.scanVpnStatus.textContent = "بررسی پورت ناموفق بود: " + (e && e.message ? e.message : e);
@@ -775,10 +744,15 @@
 
     els.btnReset.addEventListener("click", resetConfig);
     els.btnTest.addEventListener("click", testFingerprint);
-    if (els.scanProxy) els.scanProxy.addEventListener("click", scanLocalProxy);
-    if (els.scanVpnPorts) els.scanVpnPorts.addEventListener("click", () => scanVpnPorts(false, false));
-    if (els.scanVpnPortsDeep) els.scanVpnPortsDeep.addEventListener("click", () => scanVpnPorts(true, false));
-    if (els.checkTypedPort) els.checkTypedPort.addEventListener("click", () => scanVpnPorts(false, true));
+    if (els.checkTypedPort) els.checkTypedPort.addEventListener("click", scanVpnPorts);
+    els.port.addEventListener("input", () => {
+      const address = parseLocalAddress(els.port.value);
+      if (!address) return;
+      els.host.value = address.host;
+      els.port.value = String(address.port);
+      if (address.scheme) els.scheme.value = address.scheme;
+      formDirty = true;
+    });
     if (els.forgetPorts) els.forgetPorts.addEventListener("click", async () => {
       try {
         await chrome.runtime.sendMessage({ type: "FORGET_LOCAL_PORTS" });
